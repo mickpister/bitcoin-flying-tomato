@@ -416,6 +416,33 @@ bool IsExitVpnRequired() noexcept { return g_exit_vpn_required.load(std::memory_
 void SetExitVpnActive(bool active) noexcept { g_exit_vpn_active.store(active, std::memory_order_release); }
 bool IsExitVpnActive() noexcept { return g_exit_vpn_active.load(std::memory_order_acquire); }
 
+static Mutex g_exit_vpn_bind_cs;
+static std::string g_exit_vpn_bind_iface GUARDED_BY(g_exit_vpn_bind_cs);
+
+void SetExitVpnBindInterface(std::string_view iface) noexcept
+{
+    LOCK(g_exit_vpn_bind_cs);
+    g_exit_vpn_bind_iface.assign(iface.substr(0, 15));
+}
+
+std::string GetExitVpnBindInterface()
+{
+    LOCK(g_exit_vpn_bind_cs);
+    return g_exit_vpn_bind_iface;
+}
+
+static bool IsValidVpnIfaceName(std::string_view iface) noexcept
+{
+    if (iface.empty() || iface.size() > 15) return false;
+    for (char ch : iface) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsClearnetEgressPermitted() noexcept
 {
     if (!g_exit_vpn_required.load(std::memory_order_acquire)) return true;
@@ -441,6 +468,7 @@ bool ExitVpnController::Configure(const ExitVpnConfig& cfg,
                                   std::string& error_out)
 {
     const std::string prov = ToLower(cfg.provider_id);
+    std::string iface_clean = cfg.interface_name;
     if (cfg.enabled) {
         if (prov != "custom-wireguard" && prov != "custom-openvpn" && prov != "vpngate" && !FindExitVpnProvider(prov)) {
             error_out = "Unknown Exit VPN provider '" + prov + "'. Choose one of the 15 verified API providers, custom-wireguard, custom-openvpn, or vpngate.";
@@ -452,6 +480,14 @@ bool ExitVpnController::Configure(const ExitVpnConfig& cfg,
         }
         if (prov == "vpngate" && !cfg.vpngate_log_ack) {
             error_out = std::string("REFUSED: ") + VPNGATE_LOG_NOTICE;
+            return false;
+        }
+        // Never allow empty interface to silently disable the 2-second watchdog!
+        if (iface_clean.empty()) {
+            iface_clean = (prov == "custom-openvpn" || cfg.protocol == "openvpn") ? "tun0" : "wg0";
+        }
+        if (!IsValidVpnIfaceName(iface_clean)) {
+            error_out = "Invalid Exit VPN interface name (must be 1..15 ASCII letters, digits, '_' or '-').";
             return false;
         }
     }
@@ -477,6 +513,7 @@ bool ExitVpnController::Configure(const ExitVpnConfig& cfg,
 
     m_cfg = cfg;
     m_cfg.provider_id = prov;
+    m_cfg.interface_name = iface_clean;
     if (!api_key_or_token.empty()) {
         m_ram_api_secret.assign(api_key_or_token);
         m_cfg.has_api_key_in_ram = true;
@@ -487,12 +524,14 @@ bool ExitVpnController::Configure(const ExitVpnConfig& cfg,
         m_ram_wg_or_ovpn = std::move(sanitized_tunnel);
     }
 
+    SetExitVpnBindInterface(m_cfg.enabled ? m_cfg.interface_name : "");
+
     // Check live interface immediately if configured
-    if (m_cfg.enabled && !m_cfg.interface_name.empty()) {
+    if (m_cfg.enabled) {
         m_tunnel_up = ProbeVpnInterfaceUp(m_cfg.interface_name);
         m_killswitch_tripped = !m_tunnel_up;
         SetExitVpnActive(m_tunnel_up);
-    } else if (!m_cfg.enabled) {
+    } else {
         m_tunnel_up = false;
         SetExitVpnActive(false);
     }

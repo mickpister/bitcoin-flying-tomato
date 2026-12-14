@@ -857,4 +857,242 @@ BOOST_AUTO_TEST_CASE(phase5_embedded_tomato_fullnode_exit_vpn_and_mode_b_p2tr)
     }
 }
 
+BOOST_AUTO_TEST_CASE(privacy_optin_exitvpn_and_multistripe_chunking)
+{
+    // 1. Private-by-default miner vs explicit relay & searchability opt-in
+    {
+        const fs::path tmp_priv = fs::temp_directory_path() / "ft_btc_unit_priv_miner";
+        fs::remove_all(tmp_priv);
+        tomato::EmbeddedTomatoNode priv_node;
+        std::string err;
+        // Attempting public_searchable=true without dins_relay=true MUST clamp public_searchable to false!
+        BOOST_REQUIRE(priv_node.Initialize(tmp_priv, /*dins_enabled=*/true, /*dins_only=*/false,
+                                           /*swarm_enabled=*/true, dins::Disposition::MINER,
+                                           "", err, /*dins_relay=*/false, /*public_searchable=*/true));
+        BOOST_CHECK(!priv_node.IsDinsRelayOptIn());
+        BOOST_CHECK(!priv_node.IsPublicSearchable());
+        const UniValue j = priv_node.GetDinsInfoJson(false);
+        BOOST_CHECK_EQUAL(j["dins_relay_opt_in"].get_bool(), false);
+        BOOST_CHECK_EQUAL(j["public_searchable"].get_bool(), false);
+
+        // Explicit opt-in enables both relay and optional public searchability
+        const fs::path tmp_pub = fs::temp_directory_path() / "ft_btc_unit_pub_relay";
+        fs::remove_all(tmp_pub);
+        tomato::EmbeddedTomatoNode pub_node;
+        BOOST_REQUIRE(pub_node.Initialize(tmp_pub, true, false, true, dins::Disposition::MINER,
+                                          "relay-optin.tomato", err, /*dins_relay=*/true, /*public_searchable=*/true));
+        BOOST_CHECK(pub_node.IsDinsRelayOptIn());
+        BOOST_CHECK(pub_node.IsPublicSearchable());
+
+        // 2. Multi-stripe (>60 cells) chunked delivery simulating a 2-input Mode B PQ tx (~36 KB -> 120 cells)
+        std::vector<unsigned char> pq_tx_36k(36000);
+        for (size_t i = 0; i < pq_tx_36k.size(); ++i) pq_tx_36k[i] = static_cast<unsigned char>((i * 131 + 17) & 0xff);
+
+        std::array<unsigned char, 32> peer_key{};
+        peer_key.fill(0x42);
+        uint64_t epoch{0}, round{0};
+        std::vector<std::array<unsigned char, dins::WFQ_FRAMED_CELL_SIZE>> framed;
+        BOOST_REQUIRE(pub_node.StripeAndFrameForPeer(tomato::SwarmInnerType::TX, pq_tx_36k, peer_key, epoch, round, framed));
+        BOOST_REQUIRE_GT(framed.size(), 64U); // Exceeds single DINSSWARM message limit (64)
+
+        // Deliver in <= 60-cell chunks exactly as net_processing.cpp does
+        std::vector<tomato::RecoveredSwarmMessage> all_rec;
+        for (size_t off = 0; off < framed.size(); off += 60) {
+            const size_t n = std::min<size_t>(60, framed.size() - off);
+            std::vector<std::array<unsigned char, dins::WFQ_FRAMED_CELL_SIZE>> chunk(
+                framed.begin() + static_cast<ptrdiff_t>(off),
+                framed.begin() + static_cast<ptrdiff_t>(off + n));
+            auto part = priv_node.IngestFramedCells(peer_key, epoch, round, chunk);
+            all_rec.insert(all_rec.end(), part.begin(), part.end());
+        }
+        BOOST_REQUIRE_EQUAL(all_rec.size(), 1U);
+        BOOST_CHECK(all_rec[0].type == tomato::SwarmInnerType::TX);
+        BOOST_CHECK(all_rec[0].payload == pq_tx_36k);
+
+        // 3. Multipath RS(4,2) shard scattering across 3 peers: any 2 of 3 peers recover the full payload
+        std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>> raw_cells;
+        BOOST_REQUIRE(dins::SwarmStripe(pq_tx_36k, raw_cells));
+        const auto buckets = tomato::EmbeddedTomatoNode::PartitionCellsMultipath(raw_cells, 3);
+        BOOST_REQUIRE_EQUAL(buckets.size(), 3U);
+        BOOST_CHECK_EQUAL(buckets[0].size(), raw_cells.size() / 3); // Exactly 2 shards/stripe/peer
+        std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>> two_peers = buckets[0];
+        two_peers.insert(two_peers.end(), buckets[2].begin(), buckets[2].end()); // Drop peer 1 completely!
+        std::vector<unsigned char> recovered_mp;
+        BOOST_REQUIRE(dins::SwarmRecover(two_peers, recovered_mp));
+        BOOST_CHECK(recovered_mp == pq_tx_36k);
+
+        fs::remove_all(tmp_priv);
+        fs::remove_all(tmp_pub);
+    }
+
+    // 4. Exit VPN interface name validation (via Configure()) & bind-interface guard
+    {
+        tomato::ExitVpnController ctrl;
+        std::string verr;
+        tomato::ExitVpnConfig bad_cfg;
+        bad_cfg.enabled = true;
+        bad_cfg.provider_id = "mullvad";
+        bad_cfg.interface_name = "wg0;rm -rf /";
+        BOOST_CHECK(!ctrl.Configure(bad_cfg, "", "", verr));
+        bad_cfg.interface_name = "this_iface_name_is_too_long_16";
+        BOOST_CHECK(!ctrl.Configure(bad_cfg, "", "", verr));
+        // Empty interface_name must default safely to "wg0" (never bypassing 2s watchdog)
+        tomato::ExitVpnConfig empty_iface_cfg;
+        empty_iface_cfg.enabled = true;
+        empty_iface_cfg.provider_id = "mullvad";
+        empty_iface_cfg.interface_name = "";
+        BOOST_CHECK(ctrl.Configure(empty_iface_cfg, "", "", verr));
+        BOOST_CHECK_EQUAL(tomato::GetExitVpnBindInterface(), "wg0");
+    }
+    tomato::SetExitVpnBindInterface("tun_ft0");
+    BOOST_CHECK_EQUAL(tomato::GetExitVpnBindInterface(), "tun_ft0");
+    tomato::SetExitVpnBindInterface("");
+    BOOST_CHECK_EQUAL(tomato::GetExitVpnBindInterface(), "");
+}
+
+BOOST_AUTO_TEST_CASE(multichain_30min_epoch_checkpoint_and_eclipse_telemetry)
+{
+    // 1. Canonical sorted RFC-6962 DAG root MUST be order-independent across peers
+    std::array<unsigned char, 32> id_a{}; id_a.fill(0x11);
+    std::array<unsigned char, 32> id_b{}; id_b.fill(0x55);
+    std::array<unsigned char, 32> id_c{}; id_c.fill(0xaa);
+    uint32_t count1 = 0, count2 = 0;
+    const auto root1 = dins::ComputeCanonicalDagEpochRoot({id_c, id_a, id_b, id_a}, &count1);
+    const auto root2 = dins::ComputeCanonicalDagEpochRoot({id_b, id_c, id_a}, &count2);
+    BOOST_CHECK_EQUAL(count1, 4U); // Leaf 0 (MERKLE_GENESIS_ROOT) + 3 unique sorted IDs
+    BOOST_CHECK_EQUAL(count2, 4U);
+    BOOST_CHECK(root1 == root2);
+
+    // 2. Build a real PoW-valid 11-header Bitcoin UTXO_POW anchor (easy nBits = 0x207fffff)
+    const uint64_t epoch30 = 100;
+    const uint64_t t_start_ms = dins::Epoch30StartMs(epoch30);
+    const uint64_t t_end_ms = dins::Epoch30EndMs(epoch30);
+    const uint32_t base_time_sec = static_cast<uint32_t>((t_start_ms / 1000ULL) + 60);
+
+    std::vector<unsigned char> btc_proof;
+    btc_proof.push_back(11);
+    std::array<unsigned char, 32> prev_hash{};
+    prev_hash.fill(0x01);
+    for (uint32_t i = 0; i < 11; ++i) {
+        std::array<unsigned char, 80> hdr{};
+        // version = 0x20000000 LE
+        hdr[3] = 0x20;
+        std::memcpy(hdr.data() + 4, prev_hash.data(), 32);
+        // merkle root deterministic
+        hdr[36] = static_cast<unsigned char>(0xA0 + i);
+        // timestamp LE
+        const uint32_t ts = base_time_sec + i * 120;
+        hdr[68] = static_cast<unsigned char>(ts & 0xff);
+        hdr[69] = static_cast<unsigned char>((ts >> 8) & 0xff);
+        hdr[70] = static_cast<unsigned char>((ts >> 16) & 0xff);
+        hdr[71] = static_cast<unsigned char>((ts >> 24) & 0xff);
+        // nBits = 0x207fffff LE (regtest difficulty: target = 0x7fffff * 2^(8*29))
+        hdr[72] = 0xff; hdr[73] = 0xff; hdr[74] = 0x7f; hdr[75] = 0x20;
+        // Mine nonce until SHA256d(hdr)[31] <= 0x7f
+        std::array<unsigned char, 32> h1{}, h2{};
+        for (uint32_t nonce = 0; nonce < 100000; ++nonce) {
+            hdr[76] = static_cast<unsigned char>(nonce & 0xff);
+            hdr[77] = static_cast<unsigned char>((nonce >> 8) & 0xff);
+            hdr[78] = static_cast<unsigned char>((nonce >> 16) & 0xff);
+            hdr[79] = static_cast<unsigned char>((nonce >> 24) & 0xff);
+            CSHA256().Write(hdr.data(), 80).Finalize(h1.data());
+            CSHA256().Write(h1.data(), 32).Finalize(h2.data());
+            if (h2[31] < 0x7f) break;
+        }
+        prev_hash = h2;
+        btc_proof.insert(btc_proof.end(), hdr.begin(), hdr.end());
+    }
+    const uint64_t expected_mtp = base_time_sec + 5 * 120;
+
+    dins::ChainAnchorV1 btc_anchor;
+    btc_anchor.anchor_type = dins::ChainAnchorType::UTXO_POW;
+    btc_anchor.chain_tag = {'B', 'T', 'C', 0};
+    btc_anchor.tip_height = 950'000;
+    btc_anchor.tip_hash = prev_hash;
+    btc_anchor.median_time_sec = expected_mtp;
+    btc_anchor.proof = btc_proof;
+
+    dins::ChainAnchorV1 eth_anchor;
+    eth_anchor.anchor_type = dins::ChainAnchorType::EVM_BEACON_POS;
+    eth_anchor.chain_tag = {'E', 'T', 'H', 0};
+    eth_anchor.tip_height = 24'100'000;
+    eth_anchor.tip_hash.fill(0xE1);
+    eth_anchor.median_time_sec = expected_mtp + 12;
+    eth_anchor.proof.assign(232, 0x33);
+
+    dins::ChainAnchorV1 sol_anchor;
+    sol_anchor.anchor_type = dins::ChainAnchorType::SOLANA_BFT;
+    sol_anchor.chain_tag = {'S', 'O', 'L', 0};
+    sol_anchor.tip_height = 380'000'000;
+    sol_anchor.tip_hash.fill(0x50);
+    sol_anchor.median_time_sec = expected_mtp + 24;
+    sol_anchor.proof.assign(40, 0x44);
+
+    dins::EpochCheckpointV1 ckpt;
+    ckpt.epoch30 = epoch30;
+    ckpt.t_start_ms = t_start_ms;
+    ckpt.t_end_ms = t_end_ms;
+    ckpt.prev_ckpt_hash = pq::MERKLE_GENESIS_ROOT_BYTES;
+    ckpt.dag_epoch_root = root1;
+    ckpt.dag_entry_count = count1;
+    ckpt.dag_chain_acc = dins::ComputeDagChainAccumulator(pq::MERKLE_GENESIS_ROOT_BYTES, epoch30, root1);
+    ckpt.chain_anchors = {btc_anchor, eth_anchor, sol_anchor}; // Sorted strictly ascending by (type, tag)
+
+    // Sign with 2 distinct Ed25519 validators
+    std::array<unsigned char, 32> sk1{}, sk2{}, pk1{}, pk2{};
+    sk1.fill(0x21); sk2.fill(0x22);
+    pq::Ed25519PublicKey(sk1, pk1);
+    pq::Ed25519PublicKey(sk2, pk2);
+    const auto ckpt_hash = dins::ComputeEpochCheckpointHash(ckpt);
+    dins::CheckpointAttestationV1 a1{pk1, {}};
+    dins::CheckpointAttestationV1 a2{pk2, {}};
+    pq::Ed25519Sign(ckpt_hash, sk1, a1.ed_sig);
+    pq::Ed25519Sign(ckpt_hash, sk2, a2.ed_sig);
+    ckpt.attestations = (pk1 < pk2) ? std::vector{a1, a2} : std::vector{a2, a1};
+
+    // 3. Round-trip wire encode -> decode -> full verification
+    const auto wire = dins::EncodeEpochCheckpoint(ckpt);
+    BOOST_CHECK_LT(wire.size(), 1880U); // Entire 3-chain BTC+ETH+SOL checkpoint fits in 1 RS(4,2) swarm stripe!
+    dins::EpochCheckpointV1 decoded;
+    BOOST_REQUIRE(dins::DecodeEpochCheckpoint(wire, decoded));
+    std::string verr;
+    BOOST_CHECK_MESSAGE(dins::VerifyEpochCheckpoint(decoded, /*verify_pow=*/true, /*min_quorum_sigs=*/2, &verr), verr);
+
+    // Tamper 1 bit in Bitcoin MTP -> MUST fail
+    auto bad_mtp = decoded;
+    bad_mtp.chain_anchors[0].median_time_sec += 1;
+    BOOST_CHECK(!dins::VerifyEpochCheckpoint(bad_mtp, true, 2, &verr));
+
+    // Tamper 1 bit in Ed25519 signature -> MUST fail
+    auto bad_sig = decoded;
+    bad_sig.attestations[0].ed_sig[10] ^= 0x01;
+    BOOST_CHECK(!dins::VerifyEpochCheckpoint(bad_sig, true, 2, &verr));
+
+    // 4. EmbeddedTomatoNode ingestion, non-forking eclipse/clock-skew telemetry, and 2/30m per-peer rate limit
+    const fs::path tmp_dir = fs::temp_directory_path() / "ft_btc_unit_ckpt";
+    fs::remove_all(tmp_dir);
+    tomato::EmbeddedTomatoNode node;
+    std::string err;
+    BOOST_REQUIRE(node.Initialize(tmp_dir, true, false, true, dins::Disposition::MINER, "", err));
+
+    BOOST_REQUIRE(node.IngestEpochCheckpoint(/*peer_id=*/7, wire, err, true, 2));
+    // Local tip lagging 10 blocks behind PoW-verified BTC anchor -> eclipse_suspected == true
+    const auto eclipsed = node.CrossValidateTipWithCheckpoint(949'990, expected_mtp);
+    BOOST_CHECK(eclipsed.has_checkpoint);
+    BOOST_CHECK(eclipsed.eclipse_suspected);
+    BOOST_CHECK(!eclipsed.clock_skew_warning);
+    BOOST_CHECK_EQUAL(eclipsed.anchored_chain_count, 3U);
+
+    // Local tip synced -> eclipse_suspected == false; clock off by 4000s -> clock_skew_warning == true
+    const auto skewed = node.CrossValidateTipWithCheckpoint(950'000, expected_mtp + 4000);
+    BOOST_CHECK(!skewed.eclipse_suspected);
+    BOOST_CHECK(skewed.clock_skew_warning);
+
+    // Rate limit: 2nd checkpoint in same 30-min window succeeds, 3rd from same peer MUST be rejected!
+    BOOST_CHECK(node.IngestEpochCheckpoint(/*peer_id=*/7, wire, err, true, 2));
+    BOOST_CHECK(!node.IngestEpochCheckpoint(/*peer_id=*/7, wire, err, true, 2));
+
+    fs::remove_all(tmp_dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

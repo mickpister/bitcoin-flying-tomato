@@ -837,17 +837,21 @@ private:
                 uint64_t round{0};
                 std::vector<std::array<unsigned char, dins::WFQ_FRAMED_CELL_SIZE>> framed;
                 if (m_opts.tomato_node->StripeAndFrameForPeer(*inner_type, msg.data, link_key, epoch, round, framed) && !framed.empty()) {
-                    std::vector<unsigned char> wire;
-                    wire.reserve(16 + 4 + framed.size() * dins::WFQ_FRAMED_CELL_SIZE);
-                    VectorWriter writer{wire, 0};
-                    writer << epoch << round << static_cast<uint32_t>(framed.size());
-                    for (const auto& cell : framed) {
-                        writer.write(MakeByteSpan(cell));
+                    static constexpr size_t MAX_CELLS_PER_CHUNK = 60; // 10 stripes <= MAX_DINSSWARM_CELLS_PER_MSG (64)
+                    for (size_t offset = 0; offset < framed.size(); offset += MAX_CELLS_PER_CHUNK) {
+                        const size_t batch = std::min(MAX_CELLS_PER_CHUNK, framed.size() - offset);
+                        std::vector<unsigned char> wire;
+                        wire.reserve(16 + 4 + batch * dins::WFQ_FRAMED_CELL_SIZE);
+                        VectorWriter writer{wire, 0};
+                        writer << epoch << round << static_cast<uint32_t>(batch);
+                        for (size_t j = 0; j < batch; ++j) {
+                            writer.write(MakeByteSpan(framed[offset + j]));
+                        }
+                        CSerializedNetMsg swarm_msg;
+                        swarm_msg.m_type = NetMsgType::DINSSWARM;
+                        swarm_msg.data = std::move(wire);
+                        m_connman.PushMessage(&node, std::move(swarm_msg));
                     }
-                    CSerializedNetMsg swarm_msg;
-                    swarm_msg.m_type = NetMsgType::DINSSWARM;
-                    swarm_msg.data = std::move(wire);
-                    m_connman.PushMessage(&node, std::move(swarm_msg));
                     return;
                 }
             }
@@ -5451,6 +5455,13 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         const auto link_key = DerivePeerSwarmLinkKey(pfrom);
         const auto recovered = m_opts.tomato_node->IngestFramedCells(link_key, epoch, round, cells);
         for (const auto& rec : recovered) {
+            if (rec.type == tomato::SwarmInnerType::EPOCH_CHECKPOINT) {
+                std::string ckpt_err;
+                if (!m_opts.tomato_node->IngestEpochCheckpoint(pfrom.GetId(), rec.payload, ckpt_err, /*verify_pow=*/true, /*min_quorum_sigs=*/1)) {
+                    LogDebug(BCLog::NET, "Rejected DINSSWARM epoch checkpoint from peer=%d: %s\n", pfrom.GetId(), ckpt_err);
+                }
+                continue;
+            }
             std::string inner_msg_type;
             switch (rec.type) {
             case tomato::SwarmInnerType::CMPCTBLOCK: inner_msg_type = NetMsgType::CMPCTBLOCK; break;

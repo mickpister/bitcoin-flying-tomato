@@ -688,6 +688,17 @@ std::unique_ptr<Sock> ConnectDirectly(const CService& dest,
         return {};
     }
 
+#ifdef SO_BINDTODEVICE
+    if (!dest.IsLocal()) {
+        const std::string vpn_iface = tomato::GetExitVpnBindInterface();
+        if (!vpn_iface.empty()) {
+            if (sock->SetSockOpt(SOL_SOCKET, SO_BINDTODEVICE, vpn_iface.c_str(), static_cast<socklen_t>(vpn_iface.size() + 1)) != 0) {
+                LogDebug(BCLog::NET, "SO_BINDTODEVICE(%s) unavailable without CAP_NET_RAW; relying on nftables kill-switch + 2s watchdog\n", vpn_iface);
+            }
+        }
+    }
+#endif
+
     // Create a sockaddr from the specified service.
     struct sockaddr_storage sockaddr;
     socklen_t len = sizeof(sockaddr);

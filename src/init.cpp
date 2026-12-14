@@ -82,6 +82,7 @@
 #include <rpc/util.h>
 #include <scheduler.h>
 #include <script/sigcache.h>
+#include <support/cleanse.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <torcontrol.h>
@@ -597,9 +598,12 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-dinsonly", "Strict fail-closed Flying Tomato DINS-only isolation mode (default: 0). Implies -dins=1, restricts all P2P traffic to NET_DINS over garlic routing, disables OS DNS, DNS seeds, fixed seeds, Tor, and NAT-PMP, and refuses all non-loopback clearnet sockets.", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-dinsnode=<host.tomato>", "Local Flying Tomato DINS full-node hostname identity (e.g. btc.alice.tomato) anchored to the 05/Dec/2026 Genesis Merkle root.", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-dinsbridge=<ip:port>", "Local Flying Tomato DINS full-node HTTP/SAM bridge endpoint (default: 127.0.0.1:8787).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
-    argsman.AddArg("-dinsswarm", "Enable Reed-Solomon RS(4,2) 512-byte garlic swarm striping for compact blocks and headers over DINS (default: 0, implies NODE_DINS_SWARM).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-dinsswarm", "Enable Reed-Solomon RS(4,2) 512-byte garlic swarm striping for compact blocks and headers over DINS (default: 0).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-dinsrelay", "Opt in to allow this Bitcoin full node to act as a Flying Tomato DINS garlic/swarm routing relay and advertise its .dins.tomato address (default: 0; private non-relay miner by default).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-dinssearchable", "Opt in to list this node's .tomato DINS alias in public Flying Tomato directory search (default: 0; private/unlisted by default; requires -dinsrelay=1).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-dinswfq=<tier>", "Set hidden local-only 3-tier WFQ disposition for embedded Flying Tomato lanes: miner (default for Bitcoin, 4x LEDGER), active (4x SERVICE), or passive (4x STORAGE). Never published on wire.", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-exitvpn=<provider>", "Mandatory Fail-Closed Exit VPN provider for sending Bitcoin outside the internal Flying Tomato network (15 API+key providers: mullvad, ivpn, airvpn, protonvpn, windscribe, pia, azirevpn, mozilla, nordvpn, surfshark, ovpn, cloudflare_warp, tailscale, hideme, njalla; or custom-wireguard, custom-openvpn, vpngate).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-exitvpn-config=<file>", "Optional WireGuard (.conf) or OpenVPN (.ovpn) config file read once into RAM and sanitized (blocks PreUp/PostUp/script-security/plugin RCE hooks).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-exitvpnmode=<private|public>", "Exit VPN sharing mode: 'private' (default, owner-only clearnet egress) or 'public' (shared exit relay for Data Swarms; requires -exitvpn-public-ack=1).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-exitvpniface=<iface>", "VPN TUN/WireGuard interface monitored by the 2-second kill-switch watchdog (default: wg0).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-exitvpnfailover", "Allow automatic failover to verified Public Exit Pool relays if local private Exit VPN drops (default: 0).", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1055,16 +1059,18 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     const bool dins_only = args.GetBoolArg("-dinsonly", false);
     const bool dins_enabled = dins_only || args.GetBoolArg("-dins", false);
+    const bool dins_relay = dins_enabled && args.GetBoolArg("-dinsrelay", false);
     dins::SetDinsOnlyFailClosed(dins_only);
 
-    if (dins_enabled) {
+    // Private Bitcoin miners do NOT advertise NODE_DINS/NODE_DINS_SWARM publicly unless -dinsrelay=1 is opted in.
+    if (dins_relay) {
         g_local_services = ServiceFlags(g_local_services | NODE_DINS);
-    }
-    if (args.GetBoolArg("-dinsswarm", false)) {
-        g_local_services = ServiceFlags(g_local_services | NODE_DINS_SWARM);
+        if (args.GetBoolArg("-dinsswarm", false)) {
+            g_local_services = ServiceFlags(g_local_services | NODE_DINS_SWARM);
+        }
     }
     if (args.IsArgSet("-dinswfq")) {
-        const std::string wfq_arg = args.GetArg("-dinswfq", "active");
+        const std::string wfq_arg = args.GetArg("-dinswfq", "miner");
         const auto disp = dins::ParseDisposition(wfq_arg);
         if (!disp.has_value()) {
             return InitError(Untranslated(strprintf("Invalid -dinswfq tier '%s'. Expected one of: miner, active, passive.", wfq_arg)));
@@ -2082,6 +2088,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     auto& kernel_notifications{*Assert(node.notifications)};
 
     assert(!node.peerman);
+    if (!node.tomato_node) {
+        node.tomato_node = std::make_unique<tomato::EmbeddedTomatoNode>();
+    }
     peerman_opts.tomato_node = node.tomato_node.get();
     node.peerman = PeerManager::make(*node.connman, *node.addrman,
                                      node.banman.get(), chainman,
@@ -2482,6 +2491,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // Initialize Embedded Headless C++20 Linux Flying Tomato Full Node (zero external Tomato daemon required)
     const bool dins_active = g_reachable_nets.Contains(NET_DINS);
     const bool dins_swarm_active = dins_active || args.GetBoolArg("-dinsswarm", false);
+    const bool dins_relay_opt_in = dins_active && args.GetBoolArg("-dinsrelay", false);
+    const bool dins_searchable_opt_in = dins_relay_opt_in && args.GetBoolArg("-dinssearchable", false);
+    const std::string exitvpn_prov = args.GetArg("-exitvpn", "");
     dins::Disposition hidden_disp = dins::Disposition::MINER; // Hidden local-only 0xeadd default for Bitcoin
     if (args.IsArgSet("-dinswfq")) {
         if (const auto parsed_disp = dins::ParseDisposition(args.GetArg("-dinswfq", "miner"))) {
@@ -2501,8 +2513,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         tomato::SetInternalBridgeEndpoint(bridge_ep);
     }
 
-    node.tomato_node = std::make_unique<tomato::EmbeddedTomatoNode>();
-    {
+    if (!node.tomato_node) {
+        node.tomato_node = std::make_unique<tomato::EmbeddedTomatoNode>();
+    }
+    if (dins_active || dins_swarm_active || !exitvpn_prov.empty()) {
         std::string tomato_err;
         if (!node.tomato_node->Initialize(
                 args.GetDataDirNet(),
@@ -2511,15 +2525,16 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 dins_swarm_active,
                 hidden_disp,
                 args.GetArg("-dinsnode", ""),
-                tomato_err)) {
+                tomato_err,
+                dins_relay_opt_in,
+                dins_searchable_opt_in)) {
             return InitError(Untranslated(tomato_err));
         }
 
-        // Enforce Mandatory Fail-Closed Exit VPN gate for sending Bitcoin outside the internal DINS network
-        tomato::SetExitVpnRequired(dins_active);
+        // Enforce Mandatory Fail-Closed Exit VPN gate whenever -dins=1 OR -exitvpn is configured
+        tomato::SetExitVpnRequired(dins_active || !exitvpn_prov.empty());
 
-        // Apply CLI Exit VPN configuration if provided
-        const std::string exitvpn_prov = args.GetArg("-exitvpn", "");
+        // Apply CLI Exit VPN configuration if provided (including sanitized -exitvpn-config in RAM)
         if (!exitvpn_prov.empty()) {
             tomato::ExitVpnConfig vcfg;
             vcfg.enabled = true;
@@ -2533,18 +2548,40 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             vcfg.vpngate_log_ack = args.GetBoolArg("-exitvpn-vpngate-ack", false);
             vcfg.public_pool_failover = args.GetBoolArg("-exitvpnfailover", false);
 
+            std::string raw_cfg;
+            const std::string cfg_path_arg = args.GetArg("-exitvpn-config", "");
+            if (!cfg_path_arg.empty()) {
+                std::ifstream cf(cfg_path_arg, std::ios::binary);
+                if (!cf.is_open()) {
+                    return InitError(Untranslated(strprintf("Unable to read -exitvpn-config file '%s'.", cfg_path_arg)));
+                }
+                raw_cfg.assign(std::istreambuf_iterator<char>(cf), std::istreambuf_iterator<char>());
+                if (raw_cfg.size() > 65536) {
+                    memory_cleanse(raw_cfg.data(), raw_cfg.size());
+                    return InitError(Untranslated("Refused oversized -exitvpn-config file (> 64 KiB)."));
+                }
+            }
+
             std::string vpn_err;
-            if (!node.tomato_node->ExitVpn().Configure(vcfg, "", "", vpn_err)) {
+            const bool vpn_ok = node.tomato_node->ExitVpn().Configure(vcfg, "", raw_cfg, vpn_err);
+            if (!raw_cfg.empty()) {
+                memory_cleanse(raw_cfg.data(), raw_cfg.size());
+                raw_cfg.clear();
+            }
+            if (!vpn_ok) {
                 return InitError(Untranslated(vpn_err));
             }
         }
 
-        if (dins_active) {
+        // Only advertise local .dins.tomato via ADDRV2 when operator explicitly opted into -dinsrelay=1
+        if (dins_active && dins_relay_opt_in) {
             const CService local_dins_svc{node.tomato_node->GetLocalDinsAddr(), I2P_SAM31_PORT};
             AddLocal(local_dins_svc, LOCAL_MANUAL);
-            LogInfo("Embedded headless C++20 Flying Tomato full node active: %s (dins://%s, mandatory_exit_vpn=true, fail_closed=%s)\n",
-                    node.tomato_node->GetCanonicalDinsHost(),
-                    node.tomato_node->GetLocalAlias(),
+        }
+        if (dins_active) {
+            LogInfo("Embedded headless C++20 Flying Tomato full node active: relay_opt_in=%s, public_searchable=%s, mandatory_exit_vpn=true, fail_closed=%s\n",
+                    dins_relay_opt_in ? "true" : "false",
+                    dins_searchable_opt_in ? "true" : "false",
                     dins::IsDinsOnlyFailClosed() ? "true" : "false");
         }
 
@@ -2553,6 +2590,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         scheduler.scheduleEvery([tomato_ptr]() {
             tomato_ptr->RunExitVpnWatchdogTick();
         }, std::chrono::seconds{2});
+    } else {
+        tomato::SetExitVpnRequired(false);
     }
 
     connOptions.m_i2p_accept_incoming = args.GetBoolArg("-i2pacceptincoming", DEFAULT_I2P_ACCEPT_INCOMING);

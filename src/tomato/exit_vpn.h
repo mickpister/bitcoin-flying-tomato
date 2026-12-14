@@ -138,6 +138,8 @@ bool IsExitVpnRequired() noexcept;
 void SetExitVpnActive(bool active) noexcept;
 bool IsExitVpnActive() noexcept;
 bool IsClearnetEgressPermitted() noexcept;
+void SetExitVpnBindInterface(std::string_view iface) noexcept;
+std::string GetExitVpnBindInterface();
 
 /**
  * Thread-safe Mandatory Exit VPN Manager with 2-second watchdog support, RAM-only credential storage,

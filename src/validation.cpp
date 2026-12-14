@@ -37,9 +37,12 @@
 #include <policy/settings.h>
 #include <policy/truc_policy.h>
 #include <pow.h>
+#include <crypto/pq/pq2mato.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <pubkey.h>
 #include <random.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <script/sigcache.h>
 #include <signet.h>
@@ -1136,6 +1139,49 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
                     state.GetRejectReason(), state.GetDebugMessage());
         }
         return false; // state filled in by CheckInputScripts
+    }
+
+    // Flying Tomato Policy Defense (Non-Consensus / Zero Mainnet Chainsplit):
+    // Any Taproot input carrying a Mode B 17,318-byte PQ2Mato annex (0x50||"2MTO"||0x01) MUST
+    // prove valid FIPS 205 SLH-DSA-SHA2-128f signature over tap_sighash_no_annex AND matching
+    // TapTweak(opening.p_btc, H_pq_commit) == output_xonly_pubkey, preventing fake-annex mempool DoS.
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const auto& stack = tx.vin[i].scriptWitness;
+        if (stack.size() < 2 || !pq::IsPQ2MatoAnnex(stack.back())) continue;
+        const Coin& coin = m_view.AccessCoin(tx.vin[i].prevout);
+        int witver = 0;
+        std::vector<unsigned char> witprog;
+        if (!coin.out.scriptPubKey.IsWitnessProgram(witver, witprog) || witver != 1 || witprog.size() != WITNESS_V1_TAPROOT_SIZE) {
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-pq2mato-annex-non-p2tr");
+        }
+        uint8_t hash_type = SIGHASH_DEFAULT;
+        if (stack.size() == 2 && stack[0].size() == 65) {
+            hash_type = stack[0][64];
+        }
+        ScriptExecutionData exec_no_annex;
+        exec_no_annex.m_annex_init = true;
+        exec_no_annex.m_annex_present = false;
+        uint256 sighash_no_annex;
+        if (!SignatureHashSchnorr(sighash_no_annex, exec_no_annex, tx, i, hash_type, SigVersion::TAPROOT, ws.m_precomputed_txdata, MissingDataBehavior::FAIL)) {
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-pq2mato-annex-sighash");
+        }
+        std::array<unsigned char, 32> sh_arr{};
+        std::array<unsigned char, 32> out_xonly_arr{};
+        std::copy(sighash_no_annex.begin(), sighash_no_annex.end(), sh_arr.begin());
+        std::copy(witprog.begin(), witprog.end(), out_xonly_arr.begin());
+        pq::PQ2MatoOpening opening{};
+        if (!pq::VerifyPQ2MatoP2TRAnnexSignature(sh_arr, out_xonly_arr, stack.back(), &opening)) {
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-pq2mato-annex-slh-invalid");
+        }
+        const auto commit = pq::ComputePQ2MatoP2TRCommit(opening);
+        uint256 commit_u256;
+        std::copy(commit.begin(), commit.end(), commit_u256.begin());
+        const XOnlyPubKey base_xonly{opening.p_btc};
+        const XOnlyPubKey expected_xonly{witprog};
+        const auto tweaked = base_xonly.CreateTapTweak(&commit_u256);
+        if (!tweaked.has_value() || tweaked->first != expected_xonly) {
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-pq2mato-annex-commit-mismatch");
+        }
     }
 
     return true;

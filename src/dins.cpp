@@ -17,6 +17,7 @@
 #include <dins.h>
 
 #include <crypto/common.h>
+#include <crypto/pq/curve25519.h>
 #include <crypto/pq/scrypt.h>
 #include <crypto/sha256.h>
 #include <random.h>
@@ -482,6 +483,401 @@ void SetDinsOnlyFailClosed(bool enabled) noexcept
 bool IsDinsOnlyFailClosed() noexcept
 {
     return g_dins_only_fail_closed.load(std::memory_order_acquire);
+}
+
+// ---------------------------------------------------------------------------
+// 30-Minute Multi-Chain Epoch Checkpoints (FT-LEDGER-CKPT-v1 / magic "FTCK")
+// ---------------------------------------------------------------------------
+namespace {
+
+inline void AppendBE16(std::vector<unsigned char>& out, uint16_t v)
+{
+    unsigned char buf[2];
+    WriteBE16(buf, v);
+    out.insert(out.end(), buf, buf + 2);
+}
+
+inline void AppendBE32(std::vector<unsigned char>& out, uint32_t v)
+{
+    unsigned char buf[4];
+    WriteBE32(buf, v);
+    out.insert(out.end(), buf, buf + 4);
+}
+
+inline void AppendBE64(std::vector<unsigned char>& out, uint64_t v)
+{
+    unsigned char buf[8];
+    WriteBE64(buf, v);
+    out.insert(out.end(), buf, buf + 8);
+}
+
+std::array<unsigned char, 32> DoubleSha256(std::span<const unsigned char> data) noexcept
+{
+    std::array<unsigned char, 32> h1{};
+    std::array<unsigned char, 32> h2{};
+    CSHA256().Write(data.data(), data.size()).Finalize(h1.data());
+    CSHA256().Write(h1.data(), h1.size()).Finalize(h2.data());
+    return h2;
+}
+
+// Decode Bitcoin compact nBits target into a 32-byte big-endian unsigned integer.
+// Returns false if negative, zero, or overflowing 256 bits.
+bool DecodeCompactTargetBE(uint32_t nbits, std::array<unsigned char, 32>& target_be) noexcept
+{
+    target_be.fill(0);
+    const uint32_t exponent = nbits >> 24;
+    const uint32_t mantissa = nbits & 0x007fffffU;
+    if ((nbits & 0x00800000U) != 0 && mantissa != 0) return false; // negative
+    if (mantissa == 0) return false;
+    if (exponent > 34) return false;
+
+    // target = mantissa * 256^(exponent - 3)
+    if (exponent <= 3) {
+        const uint32_t shifted = mantissa >> (8 * (3 - exponent));
+        if (shifted == 0) return false;
+        target_be[29] = static_cast<unsigned char>((shifted >> 16) & 0xff);
+        target_be[30] = static_cast<unsigned char>((shifted >> 8) & 0xff);
+        target_be[31] = static_cast<unsigned char>(shifted & 0xff);
+        return true;
+    }
+
+    const size_t shift_bytes = exponent - 3;
+    // Check overflow above byte 0 (most significant byte of 32-byte BE array)
+    for (int b = 0; b < 3; ++b) {
+        const unsigned char byte_val = static_cast<unsigned char>((mantissa >> (8 * b)) & 0xff);
+        if (byte_val == 0) continue;
+        const size_t pos_from_lsb = shift_bytes + static_cast<size_t>(b);
+        if (pos_from_lsb >= 32) return false; // overflow
+        target_be[31 - pos_from_lsb] = byte_val;
+    }
+    return true;
+}
+
+bool AnchorOrderLess(const ChainAnchorV1& a, const ChainAnchorV1& b) noexcept
+{
+    if (a.anchor_type != b.anchor_type) {
+        return static_cast<uint8_t>(a.anchor_type) < static_cast<uint8_t>(b.anchor_type);
+    }
+    return a.chain_tag < b.chain_tag;
+}
+
+bool AnchorKeyEqual(const ChainAnchorV1& a, const ChainAnchorV1& b) noexcept
+{
+    return a.anchor_type == b.anchor_type && a.chain_tag == b.chain_tag;
+}
+
+} // namespace
+
+std::array<unsigned char, 32> ComputeCanonicalDagEpochRoot(
+    const std::vector<std::array<unsigned char, 32>>& entry_ids,
+    uint32_t* leaf_count_out) noexcept
+{
+    // Canonical ascending sort + deduplication (excludes MERKLE_GENESIS_ROOT which is pinned to Leaf 0)
+    std::vector<std::array<unsigned char, 32>> sorted;
+    sorted.reserve(entry_ids.size());
+    for (const auto& id : entry_ids) {
+        if (id == pq::MERKLE_GENESIS_ROOT_BYTES) continue;
+        sorted.push_back(id);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::vector<std::array<unsigned char, 32>> level;
+    level.reserve(1 + sorted.size());
+    level.push_back(MerkleLeaf(pq::MERKLE_GENESIS_ROOT_BYTES));
+    for (const auto& id : sorted) {
+        level.push_back(MerkleLeaf(id));
+    }
+    if (leaf_count_out) {
+        *leaf_count_out = static_cast<uint32_t>(level.size());
+    }
+
+    // RFC-6962 odd-node promotion (exact parity with dins-cert.mjs:buildLevels)
+    while (level.size() > 1) {
+        std::vector<std::array<unsigned char, 32>> next;
+        next.reserve((level.size() + 1) / 2);
+        for (size_t i = 0; i < level.size(); i += 2) {
+            if (i + 1 < level.size()) {
+                next.push_back(MerkleBranch(level[i], level[i + 1]));
+            } else {
+                next.push_back(level[i]);
+            }
+        }
+        level = std::move(next);
+    }
+    return level[0];
+}
+
+std::array<unsigned char, 32> ComputeDagChainAccumulator(
+    std::span<const unsigned char, 32> prev_acc,
+    uint64_t epoch30,
+    std::span<const unsigned char, 32> dag_epoch_root) noexcept
+{
+    static constexpr char DOMAIN_TAG[] = "flying-tomato/ledger-ckpt-acc/v1";
+    unsigned char ep_be[8];
+    WriteBE64(ep_be, epoch30);
+    std::array<unsigned char, 32> out{};
+    CSHA256()
+        .Write(reinterpret_cast<const unsigned char*>(DOMAIN_TAG), sizeof(DOMAIN_TAG) - 1)
+        .Write(prev_acc.data(), 32)
+        .Write(ep_be, 8)
+        .Write(dag_epoch_root.data(), 32)
+        .Finalize(out.data());
+    return out;
+}
+
+bool VerifyUtxoPowAnchor(const ChainAnchorV1& anchor,
+                         bool verify_pow,
+                         std::string* error_out) noexcept
+{
+    auto fail = [&](const char* msg) {
+        if (error_out) *error_out = msg;
+        return false;
+    };
+    if (anchor.anchor_type != ChainAnchorType::UTXO_POW) return fail("anchor is not UTXO_POW");
+    if (anchor.proof.empty()) return fail("empty UTXO_POW proof");
+
+    const uint8_t header_count = anchor.proof[0];
+    if (header_count == 0 || header_count > 11) return fail("UTXO_POW header_count must be 1..11");
+    if (anchor.proof.size() != 1 + static_cast<size_t>(header_count) * 80) {
+        return fail("UTXO_POW proof byte length mismatch");
+    }
+
+    std::vector<uint32_t> timestamps;
+    timestamps.reserve(header_count);
+    std::array<unsigned char, 32> prev_hash{};
+
+    for (size_t i = 0; i < header_count; ++i) {
+        const unsigned char* hdr = anchor.proof.data() + 1 + i * 80;
+        const std::span<const unsigned char> hdr_span{hdr, 80};
+        const auto cur_hash = DoubleSha256(hdr_span);
+
+        if (i > 0) {
+            if (std::memcmp(hdr + 4, prev_hash.data(), 32) != 0) {
+                return fail("UTXO_POW broken prevBlockHash linkage");
+            }
+        }
+        if (verify_pow) {
+            const uint32_t nbits = ReadLE32(hdr + 72);
+            std::array<unsigned char, 32> target_be{};
+            if (!DecodeCompactTargetBE(nbits, target_be)) {
+                return fail("UTXO_POW invalid compact nBits target");
+            }
+            std::array<unsigned char, 32> hash_be{};
+            for (size_t b = 0; b < 32; ++b) hash_be[b] = cur_hash[31 - b];
+            if (hash_be > target_be) {
+                return fail("UTXO_POW header hash exceeds PoW target");
+            }
+        }
+        timestamps.push_back(ReadLE32(hdr + 68));
+        prev_hash = cur_hash;
+    }
+
+    if (prev_hash != anchor.tip_hash) {
+        return fail("UTXO_POW tip_hash does not match final header SHA256d");
+    }
+
+    std::sort(timestamps.begin(), timestamps.end());
+    const uint64_t computed_mtp = timestamps[timestamps.size() / 2];
+    if (computed_mtp != anchor.median_time_sec) {
+        return fail("UTXO_POW median_time_sec does not match computed MTP");
+    }
+    return true;
+}
+
+std::vector<unsigned char> EncodeEpochCheckpointBody(const EpochCheckpointV1& ckpt)
+{
+    std::vector<unsigned char> out;
+    out.reserve(256 + ckpt.chain_anchors.size() * 128);
+    out.insert(out.end(), CKPT_MAGIC.begin(), CKPT_MAGIC.end());
+    out.push_back(ckpt.version);
+    AppendBE64(out, ckpt.epoch30);
+    AppendBE64(out, ckpt.t_start_ms);
+    AppendBE64(out, ckpt.t_end_ms);
+    out.insert(out.end(), ckpt.prev_ckpt_hash.begin(), ckpt.prev_ckpt_hash.end());
+    out.insert(out.end(), ckpt.dag_epoch_root.begin(), ckpt.dag_epoch_root.end());
+    AppendBE32(out, ckpt.dag_entry_count);
+    out.insert(out.end(), ckpt.dag_chain_acc.begin(), ckpt.dag_chain_acc.end());
+    out.push_back(static_cast<unsigned char>(ckpt.chain_anchors.size()));
+
+    for (const auto& a : ckpt.chain_anchors) {
+        out.push_back(static_cast<unsigned char>(a.anchor_type));
+        out.insert(out.end(), a.chain_tag.begin(), a.chain_tag.end());
+        AppendBE64(out, a.tip_height);
+        out.insert(out.end(), a.tip_hash.begin(), a.tip_hash.end());
+        AppendBE64(out, a.median_time_sec);
+        AppendBE16(out, static_cast<uint16_t>(a.proof.size()));
+        out.insert(out.end(), a.proof.begin(), a.proof.end());
+    }
+    return out;
+}
+
+std::array<unsigned char, 32> ComputeEpochCheckpointHash(const EpochCheckpointV1& ckpt)
+{
+    static constexpr char SIGN_DOMAIN[] = "flying-tomato/ledger-ckpt/v1";
+    const auto body = EncodeEpochCheckpointBody(ckpt);
+    std::array<unsigned char, 32> digest{};
+    CSHA256()
+        .Write(reinterpret_cast<const unsigned char*>(SIGN_DOMAIN), sizeof(SIGN_DOMAIN) - 1)
+        .Write(body.data(), body.size())
+        .Finalize(digest.data());
+    return digest;
+}
+
+std::vector<unsigned char> EncodeEpochCheckpoint(const EpochCheckpointV1& ckpt)
+{
+    auto out = EncodeEpochCheckpointBody(ckpt);
+    out.push_back(static_cast<unsigned char>(ckpt.attestations.size()));
+    for (const auto& att : ckpt.attestations) {
+        out.insert(out.end(), att.signer_ed_pub.begin(), att.signer_ed_pub.end());
+        out.insert(out.end(), att.ed_sig.begin(), att.ed_sig.end());
+    }
+    return out;
+}
+
+bool DecodeEpochCheckpoint(std::span<const unsigned char> raw, EpochCheckpointV1& out) noexcept
+{
+    size_t pos = 0;
+    auto need = [&](size_t n) -> bool { return pos <= raw.size() && n <= raw.size() - pos; };
+    if (!need(4 + 1 + 8 + 8 + 8 + 32 + 32 + 4 + 32 + 1)) return false;
+
+    if (std::memcmp(raw.data(), CKPT_MAGIC.data(), 4) != 0) return false;
+    pos += 4;
+
+    EpochCheckpointV1 parsed;
+    parsed.version = raw[pos++];
+    if (parsed.version != CKPT_VERSION) return false;
+
+    parsed.epoch30 = ReadBE64(raw.data() + pos); pos += 8;
+    parsed.t_start_ms = ReadBE64(raw.data() + pos); pos += 8;
+    parsed.t_end_ms = ReadBE64(raw.data() + pos); pos += 8;
+    std::memcpy(parsed.prev_ckpt_hash.data(), raw.data() + pos, 32); pos += 32;
+    std::memcpy(parsed.dag_epoch_root.data(), raw.data() + pos, 32); pos += 32;
+    parsed.dag_entry_count = ReadBE32(raw.data() + pos); pos += 4;
+    std::memcpy(parsed.dag_chain_acc.data(), raw.data() + pos, 32); pos += 32;
+
+    const uint8_t anchor_count = raw[pos++];
+    if (anchor_count == 0 || anchor_count > CKPT_MAX_ANCHORS) return false;
+    parsed.chain_anchors.reserve(anchor_count);
+
+    for (uint8_t i = 0; i < anchor_count; ++i) {
+        if (!need(1 + 4 + 8 + 32 + 8 + 2)) return false;
+        ChainAnchorV1 a;
+        a.anchor_type = static_cast<ChainAnchorType>(raw[pos++]);
+        std::memcpy(a.chain_tag.data(), raw.data() + pos, 4); pos += 4;
+        a.tip_height = ReadBE64(raw.data() + pos); pos += 8;
+        std::memcpy(a.tip_hash.data(), raw.data() + pos, 32); pos += 32;
+        a.median_time_sec = ReadBE64(raw.data() + pos); pos += 8;
+        const uint16_t proof_len = ReadBE16(raw.data() + pos); pos += 2;
+        if (proof_len > CKPT_MAX_PROOF_LEN || !need(proof_len)) return false;
+        a.proof.assign(raw.begin() + static_cast<ptrdiff_t>(pos), raw.begin() + static_cast<ptrdiff_t>(pos + proof_len));
+        pos += proof_len;
+        parsed.chain_anchors.push_back(std::move(a));
+    }
+
+    if (!need(1)) return false;
+    const uint8_t sig_count = raw[pos++];
+    if (sig_count > CKPT_MAX_SIGS || !need(static_cast<size_t>(sig_count) * 96)) return false;
+    parsed.attestations.reserve(sig_count);
+    for (uint8_t i = 0; i < sig_count; ++i) {
+        CheckpointAttestationV1 att;
+        std::memcpy(att.signer_ed_pub.data(), raw.data() + pos, 32); pos += 32;
+        std::memcpy(att.ed_sig.data(), raw.data() + pos, 64); pos += 64;
+        parsed.attestations.push_back(att);
+    }
+
+    if (pos != raw.size()) return false; // reject trailing garbage bytes
+    out = std::move(parsed);
+    return true;
+}
+
+bool VerifyEpochCheckpoint(const EpochCheckpointV1& ckpt,
+                           bool verify_pow,
+                           size_t min_quorum_sigs,
+                           std::string* error_out) noexcept
+{
+    auto fail = [&](const char* msg) {
+        if (error_out) *error_out = msg;
+        return false;
+    };
+    if (ckpt.version != CKPT_VERSION) return fail("unsupported checkpoint version");
+    if (ckpt.t_start_ms != Epoch30StartMs(ckpt.epoch30) || ckpt.t_end_ms != Epoch30EndMs(ckpt.epoch30)) {
+        return fail("checkpoint timestamps do not match 30-minute epoch30 window");
+    }
+    if (ckpt.dag_entry_count == 0) return fail("dag_entry_count must be >= 1 (Leaf 0 genesis anchor)");
+    if (ckpt.chain_anchors.empty() || ckpt.chain_anchors.size() > CKPT_MAX_ANCHORS) {
+        return fail("chain_anchors count must be 1..16");
+    }
+
+    std::vector<uint64_t> anchor_times_sec;
+    anchor_times_sec.reserve(ckpt.chain_anchors.size());
+
+    for (size_t i = 0; i < ckpt.chain_anchors.size(); ++i) {
+        const auto& a = ckpt.chain_anchors[i];
+        if (i > 0) {
+            if (!AnchorOrderLess(ckpt.chain_anchors[i - 1], a) || AnchorKeyEqual(ckpt.chain_anchors[i - 1], a)) {
+                return fail("chain_anchors must be strictly sorted ascending and unique");
+            }
+        }
+        if (a.proof.size() > CKPT_MAX_PROOF_LEN) return fail("chain anchor proof exceeds 1024 B");
+
+        switch (a.anchor_type) {
+        case ChainAnchorType::UTXO_POW: {
+            std::string sub_err;
+            if (!VerifyUtxoPowAnchor(a, verify_pow, &sub_err)) {
+                if (error_out) *error_out = sub_err;
+                return false;
+            }
+            break;
+        }
+        case ChainAnchorType::EVM_BEACON_POS:
+            // slot(8) || state_root(32) || l2_batch_root(32) || sync_committee_bits(64) || bls_agg_sig(96) = 232 B
+            if (a.proof.size() != 232) return fail("EVM_BEACON_POS proof must be exactly 232 bytes");
+            break;
+        case ChainAnchorType::SOLANA_BFT:
+            // parent_slot(8) || bank_hash(32) = 40 B
+            if (a.proof.size() != 40) return fail("SOLANA_BFT proof must be exactly 40 bytes");
+            break;
+        case ChainAnchorType::GENERIC_LEDGER:
+            // work_or_round(32) = 32 B
+            if (a.proof.size() != 32) return fail("GENERIC_LEDGER proof must be exactly 32 bytes");
+            break;
+        default:
+            return fail("unknown chain anchor type");
+        }
+        if (a.median_time_sec > 0) anchor_times_sec.push_back(a.median_time_sec);
+    }
+
+    // Multi-chain median time window check: tolerate up to +/- 7200s (2h, matching Bitcoin MAX_FUTURE_BLOCK_TIME)
+    if (!anchor_times_sec.empty()) {
+        std::sort(anchor_times_sec.begin(), anchor_times_sec.end());
+        const uint64_t median_chain_sec = anchor_times_sec[anchor_times_sec.size() / 2];
+        const uint64_t t_start_sec = ckpt.t_start_ms / 1000ULL;
+        const uint64_t t_end_sec = ckpt.t_end_ms / 1000ULL;
+        static constexpr uint64_t MAX_CLOCK_DRIFT_SEC = 7200ULL;
+        if (median_chain_sec + MAX_CLOCK_DRIFT_SEC < t_start_sec || median_chain_sec > t_end_sec + MAX_CLOCK_DRIFT_SEC) {
+            return fail("multi-chain median time outside +/- 7200s epoch window");
+        }
+    }
+
+    if (ckpt.attestations.size() < min_quorum_sigs) {
+        return fail("insufficient checkpoint quorum signatures");
+    }
+    if (ckpt.attestations.size() > CKPT_MAX_SIGS) {
+        return fail("too many checkpoint attestations");
+    }
+
+    const auto ckpt_hash = ComputeEpochCheckpointHash(ckpt);
+    for (size_t i = 0; i < ckpt.attestations.size(); ++i) {
+        const auto& att = ckpt.attestations[i];
+        if (i > 0 && !(ckpt.attestations[i - 1].signer_ed_pub < att.signer_ed_pub)) {
+            return fail("attestations must be strictly sorted ascending by unique signer_ed_pub");
+        }
+        if (!pq::Ed25519VerifyStrict(ckpt_hash, att.ed_sig, att.signer_ed_pub)) {
+            return fail("invalid Ed25519 checkpoint attestation signature");
+        }
+    }
+    return true;
 }
 
 } // namespace dins

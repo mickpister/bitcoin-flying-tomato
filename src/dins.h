@@ -140,6 +140,108 @@ std::array<unsigned char, WFQ_FRAMED_CELL_SIZE> FrameLaneCell(
 void SetDinsOnlyFailClosed(bool enabled) noexcept;
 bool IsDinsOnlyFailClosed() noexcept;
 
+// ---------------------------------------------------------------------------
+// 30-Minute Multi-Chain Epoch Checkpoints (FT-LEDGER-CKPT-v1 / magic "FTCK")
+// Byte-identical wire format & cryptographic semantics with dins-cert.mjs.
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t CKPT_EPOCH_MS      = 1'800'000ULL; // 30 minutes = 1,800,000 ms
+inline constexpr uint8_t  CKPT_VERSION       = 1;
+inline constexpr size_t   CKPT_MAX_ANCHORS   = 16;
+inline constexpr size_t   CKPT_MAX_PROOF_LEN = 1024;
+inline constexpr size_t   CKPT_MAX_SIGS      = 64;
+inline constexpr std::array<unsigned char, 4> CKPT_MAGIC = {'F', 'T', 'C', 'K'};
+
+enum class ChainAnchorType : uint8_t {
+    UTXO_POW       = 0x01, // Bitcoin / Litecoin / Dogecoin: 1..11 x 80B headers (PoW + MTP(11))
+    EVM_BEACON_POS = 0x02, // Ethereum Beacon + L2 roots: slot(8) || state(32) || l2Root(32) || bits(64) || blsSig(96)
+    SOLANA_BFT     = 0x03, // Solana: parent_slot(8) || bank_hash(32)
+    GENERIC_LEDGER = 0x04, // Monero / Zcash / pluggable: work_or_round(32)
+};
+
+struct ChainAnchorV1 {
+    ChainAnchorType anchor_type{ChainAnchorType::UTXO_POW};
+    std::array<unsigned char, 4> chain_tag{'B', 'T', 'C', 0};
+    uint64_t tip_height{0};
+    std::array<unsigned char, 32> tip_hash{};
+    uint64_t median_time_sec{0};
+    std::vector<unsigned char> proof;
+};
+
+struct CheckpointAttestationV1 {
+    std::array<unsigned char, 32> signer_ed_pub{};
+    std::array<unsigned char, 64> ed_sig{};
+};
+
+struct EpochCheckpointV1 {
+    uint8_t version{CKPT_VERSION};
+    uint64_t epoch30{0};
+    uint64_t t_start_ms{GENESIS_FLOOR_MS};
+    uint64_t t_end_ms{GENESIS_FLOOR_MS + CKPT_EPOCH_MS};
+    std::array<unsigned char, 32> prev_ckpt_hash{};
+    std::array<unsigned char, 32> dag_epoch_root{};
+    uint32_t dag_entry_count{1};
+    std::array<unsigned char, 32> dag_chain_acc{};
+    std::vector<ChainAnchorV1> chain_anchors;
+    std::vector<CheckpointAttestationV1> attestations;
+};
+
+inline constexpr uint64_t Epoch30Of(uint64_t t_ms) noexcept
+{
+    return t_ms >= GENESIS_FLOOR_MS ? (t_ms - GENESIS_FLOOR_MS) / CKPT_EPOCH_MS : 0;
+}
+
+inline constexpr uint64_t Epoch30StartMs(uint64_t epoch30) noexcept
+{
+    return GENESIS_FLOOR_MS + epoch30 * CKPT_EPOCH_MS;
+}
+
+inline constexpr uint64_t Epoch30EndMs(uint64_t epoch30) noexcept
+{
+    return Epoch30StartMs(epoch30) + CKPT_EPOCH_MS;
+}
+
+/**
+ * Compute canonical sorted RFC-6962 binary Merkle root over 32-byte DAG entry IDs
+ * with Leaf 0 permanently pinned to MERKLE_GENESIS_ROOT (matching dins-cert.mjs & fednet.mjs).
+ */
+std::array<unsigned char, 32> ComputeCanonicalDagEpochRoot(
+    const std::vector<std::array<unsigned char, 32>>& entry_ids,
+    uint32_t* leaf_count_out = nullptr) noexcept;
+
+/** Compute chain accumulator SHA-256("flying-tomato/ledger-ckpt-acc/v1" || prev_acc || u64_be(epoch30) || dag_epoch_root). */
+std::array<unsigned char, 32> ComputeDagChainAccumulator(
+    std::span<const unsigned char, 32> prev_acc,
+    uint64_t epoch30,
+    std::span<const unsigned char, 32> dag_epoch_root) noexcept;
+
+/** Standalone UTXO PoW + linkage + exact MTP(11) verifier for 0x01 UTXO_POW anchors (zero UTXO set needed). */
+bool VerifyUtxoPowAnchor(const ChainAnchorV1& anchor,
+                         bool verify_pow = true,
+                         std::string* error_out = nullptr) noexcept;
+
+/** Canonical binary encoding of the signed checkpoint body (without trailing attestations). */
+std::vector<unsigned char> EncodeEpochCheckpointBody(const EpochCheckpointV1& ckpt);
+
+/** Domain-separated signing hash: SHA-256("flying-tomato/ledger-ckpt/v1" || canonical_body). */
+std::array<unsigned char, 32> ComputeEpochCheckpointHash(const EpochCheckpointV1& ckpt);
+
+/** Full wire encoding / decoding of EpochCheckpointV1 (body + sorted Ed25519 attestations). */
+std::vector<unsigned char> EncodeEpochCheckpoint(const EpochCheckpointV1& ckpt);
+bool DecodeEpochCheckpoint(std::span<const unsigned char> raw, EpochCheckpointV1& out) noexcept;
+
+/**
+ * Cryptographically verify an EpochCheckpointV1:
+ *  - magic, version, exact 30-minute [t_start_ms, t_end_ms] alignment
+ *  - canonical sorted unique chain_anchors[] (1..16)
+ *  - standalone UTXO PoW + MTP(11), EVM Beacon structure, Solana & Generic anchor checks
+ *  - multi-chain Byzantine median time consistency
+ *  - strict RFC-8032 Ed25519 quorum signatures (unique sorted signers, >= min_quorum_sigs)
+ */
+bool VerifyEpochCheckpoint(const EpochCheckpointV1& ckpt,
+                           bool verify_pow = true,
+                           size_t min_quorum_sigs = 0,
+                           std::string* error_out = nullptr) noexcept;
+
 } // namespace dins
 
 #endif // BITCOIN_DINS_H

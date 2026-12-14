@@ -43,10 +43,11 @@ namespace tomato {
 
 /** Inner Bitcoin P2P payload envelope carried inside RS(4,2) 512-byte swarm pieces. */
 enum class SwarmInnerType : uint8_t {
-    CMPCTBLOCK = 1,
-    HEADERS    = 2,
-    TX         = 3,
-    BLOCKTXN   = 4,
+    CMPCTBLOCK       = 1,
+    HEADERS          = 2,
+    TX               = 3,
+    BLOCKTXN         = 4,
+    EPOCH_CHECKPOINT = 5, // 30-minute multi-chain EpochCheckpointV1 ("FTCK")
 };
 
 struct PchClove {
@@ -73,6 +74,7 @@ struct NodeIdentity {
     std::string alias_tomato;        // e.g. btc.alice.tomato or btc-<16b32>.node.tomato
     std::string exit_b32;            // <52-b32>.b32.i2p (never an IP)
     dins::BlindedDinsKeys alias_dag_keys;
+    bool public_searchable{false};   // Strictly private/unlisted unless -dinsrelay=1 -dinssearchable=1
     uint64_t epoch_index{0};
     uint64_t created_ms{0};
 
@@ -86,6 +88,7 @@ struct DinsDagRecord {
     std::array<unsigned char, 32> owner_ed_pub{};
     std::array<unsigned char, ADDR_DINS_SIZE> locator96{};
     uint64_t first_seen_ms{dins::GENESIS_FLOOR_MS};
+    bool public_searchable{false}; // Private by default — excluded from public directory gossip unless opted in
     std::array<unsigned char, 64> sig{};
 };
 
@@ -105,6 +108,7 @@ struct SwarmMetricsSnapshot {
     uint64_t headers_striped{0};
     uint64_t txs_striped{0};
     uint64_t blocktxn_striped{0};
+    uint64_t checkpoints_striped{0};
     uint64_t oversized_fallbacks{0};
     uint64_t stored_cells_on_disk{0};
     std::array<uint64_t, 6> wfq_enqueued{};
@@ -146,6 +150,8 @@ private:
     bool m_dins_enabled GUARDED_BY(m_cs){false};
     bool m_dins_only GUARDED_BY(m_cs){false};
     bool m_swarm_enabled GUARDED_BY(m_cs){false};
+    bool m_dins_relay GUARDED_BY(m_cs){false};        // Opt-in DINS garlic routing relay (default OFF = private miner)
+    bool m_public_searchable GUARDED_BY(m_cs){false}; // Opt-in public .tomato directory searchability (default OFF)
     bool m_sam_bound GUARDED_BY(m_cs){false};
     fs::path m_data_dir GUARDED_BY(m_cs);
 
@@ -170,6 +176,12 @@ private:
     uint64_t m_local_round GUARDED_BY(m_cs){1};
     uint256 m_last_mined_block_hash GUARDED_BY(m_cs);
 
+    // Latest verified 30-minute multi-chain epoch checkpoint (non-consensus eclipse & clock-skew telemetry)
+    std::optional<dins::EpochCheckpointV1> m_latest_ckpt GUARDED_BY(m_cs);
+    std::array<unsigned char, 32> m_latest_ckpt_hash GUARDED_BY(m_cs){};
+    uint64_t m_ckpt_received_count GUARDED_BY(m_cs){0};
+    std::map<int64_t, std::pair<uint64_t, uint32_t>> m_ckpt_peer_rate GUARDED_BY(m_cs); // peer_id -> (window_epoch30, count)
+
     ExitVpnController m_exit_vpn;
 
     void RebuildLocatorLocked() EXCLUSIVE_LOCKS_REQUIRED(m_cs);
@@ -180,6 +192,18 @@ private:
     void PersistLocalCellLocked(const std::array<unsigned char, dins::SWARM_CELL_SIZE>& cell) EXCLUSIVE_LOCKS_REQUIRED(m_cs);
 
 public:
+    struct CheckpointCrossCheckTelemetry {
+        bool has_checkpoint{false};
+        uint64_t ckpt_epoch30{0};
+        uint64_t btc_anchor_height{0};
+        uint64_t btc_anchor_mtp_sec{0};
+        int64_t height_lag{0};
+        int64_t clock_skew_sec{0};
+        bool eclipse_suspected{false};
+        bool clock_skew_warning{false};
+        size_t anchored_chain_count{0};
+    };
+
     EmbeddedTomatoNode() = default;
     ~EmbeddedTomatoNode() = default;
 
@@ -190,10 +214,15 @@ public:
                     bool swarm_enabled,
                     dins::Disposition hidden_disposition,
                     std::string_view optional_dins_alias,
-                    std::string& error_out) EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+                    std::string& error_out,
+                    bool dins_relay = false,
+                    bool public_searchable = false) EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
 
     bool IsDinsEnabled() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
     bool IsSwarmActive() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+    bool IsDinsRelayOptIn() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+    bool IsPublicSearchable() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+    uint64_t GetCurrentEpoch7d() const noexcept;
     dins::Disposition GetHiddenDisposition() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
     CNetAddr GetLocalDinsAddr() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
     std::string GetCanonicalDinsHost() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
@@ -209,7 +238,7 @@ public:
     std::optional<CNetAddr> ResolveTomatoHost(std::string_view tomato_host) const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
 
     /**
-     * Stripe an outbound Bitcoin ledger payload (CMPCTBLOCK / HEADERS / TX / BLOCKTXN) into
+     * Stripe an outbound Bitcoin ledger payload (CMPCTBLOCK / HEADERS / TX / BLOCKTXN / EPOCH_CHECKPOINT) into
      * RS(4,2) 512B cells, schedule via hidden 0xeadd virtual-finish-time WFQ, and frame to 514B
      * using rotating PRF lane tags keyed on `peer_link_key` (never leaking 0xeadd on the wire!).
      */
@@ -219,6 +248,15 @@ public:
                                uint64_t& epoch_out,
                                uint64_t& round_out,
                                std::vector<std::array<unsigned char, dins::WFQ_FRAMED_CELL_SIZE>>& framed_out) EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+
+    /**
+     * Partition RS(4,2) 512B cells across `peer_count >= 3` multipath swarm peers so each peer
+     * carries 2 shards per stripe (cutting per-link bandwidth from 1.64x to 0.55x while keeping
+     * any 2 of 3 peers sufficient to recover the piece).
+     */
+    static std::vector<std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>> PartitionCellsMultipath(
+        const std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>& cells,
+        size_t peer_count);
 
     /**
      * Route a freshly mined block (live OR virtual/solo/regtest with 0 peers!) through the
@@ -236,6 +274,21 @@ public:
         uint64_t epoch,
         uint64_t round,
         const std::vector<std::array<unsigned char, dins::WFQ_FRAMED_CELL_SIZE>>& framed_cells) EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+
+    /**
+     * Verify & store an inbound 30-minute multi-chain EpochCheckpointV1 ("FTCK"), enforcing
+     * per-peer rate limiting (<= 2 checkpoints per 1800s epoch) and strictly non-forking telemetry.
+     */
+    bool IngestEpochCheckpoint(int64_t peer_id,
+                               std::span<const unsigned char> raw_ckpt,
+                               std::string& error_out,
+                               bool verify_pow = true,
+                               size_t min_quorum_sigs = 0) EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
+
+    /** Non-forking cross-validation of local Bitcoin tip vs latest verified 30-minute multi-chain checkpoint. */
+    CheckpointCrossCheckTelemetry CrossValidateTipWithCheckpoint(
+        uint64_t local_tip_height,
+        uint64_t local_mtp_sec) const EXCLUSIVE_LOCKS_REQUIRED(!m_cs);
 
     /** Run the 2-second Exit VPN watchdog tick using the node's persistent identity for signed EXIT-REVOKE. */
     void RunExitVpnWatchdogTick() EXCLUSIVE_LOCKS_REQUIRED(!m_cs);

@@ -274,7 +274,8 @@ bool EmbeddedTomatoNode::LoadOrCreateIdentityLocked(const fs::path& tomato_dir, 
     memory_cleanse(slh_seed.data(), slh_seed.size());
 
     m_identity.created_ms = std::max<uint64_t>(NowMs(), dins::GENESIS_FLOOR_MS);
-    m_identity.epoch_index = (m_identity.created_ms - dins::GENESIS_FLOOR_MS) / (7ULL * 24ULL * 3600ULL * 1000ULL);
+    m_identity.epoch_index = m_identity.created_ms / (7ULL * 24ULL * 3600ULL * 1000ULL);
+    m_identity.public_searchable = m_public_searchable;
 
     RebuildLocatorLocked();
 
@@ -286,13 +287,14 @@ bool EmbeddedTomatoNode::LoadOrCreateIdentityLocked(const fs::path& tomato_dir, 
     }
     dins::DeriveDinsDagKeys(m_identity.alias_tomato, m_identity.alias_dag_keys);
 
-    // Self-anchor local node's .tomato alias into the embedded DAG
+    // Self-anchor local node's .tomato alias into the local DAG (strictly private unless -dinsrelay=1 -dinssearchable=1)
     DinsDagRecord self_rec;
     self_rec.alias = m_identity.alias_tomato;
     self_rec.tk = m_identity.alias_dag_keys.tk;
     self_rec.owner_ed_pub = m_identity.ed_pub;
     self_rec.locator96 = m_identity.locator96;
     self_rec.first_seen_ms = m_identity.created_ms;
+    self_rec.public_searchable = m_public_searchable;
     const auto digest = HashDinsRecord(self_rec);
     pq::Ed25519Sign(digest, m_identity.ed_secret, self_rec.sig);
     const std::string tk_hex = HexStr(self_rec.tk);
@@ -359,13 +361,18 @@ bool EmbeddedTomatoNode::Initialize(const fs::path& net_data_dir,
                                     bool swarm_enabled,
                                     dins::Disposition hidden_disposition,
                                     std::string_view optional_dins_alias,
-                                    std::string& error_out)
+                                    std::string& error_out,
+                                    bool dins_relay,
+                                    bool public_searchable)
 {
     LOCK(m_cs);
     m_data_dir = net_data_dir / "tomato";
     m_dins_enabled = dins_enabled;
     m_dins_only = dins_only;
     m_swarm_enabled = swarm_enabled;
+    m_dins_relay = dins_enabled && dins_relay;
+    // Public directory searchability strictly requires opting into DINS garlic relay mode
+    m_public_searchable = m_dins_relay && public_searchable;
     SetDispositionWeightsLocked(hidden_disposition);
 
     if (!LoadOrCreateIdentityLocked(m_data_dir, optional_dins_alias)) {
@@ -387,6 +394,23 @@ bool EmbeddedTomatoNode::IsSwarmActive() const
 {
     LOCK(m_cs);
     return m_initialized && (m_swarm_enabled || m_dins_enabled);
+}
+
+bool EmbeddedTomatoNode::IsDinsRelayOptIn() const
+{
+    LOCK(m_cs);
+    return m_initialized && m_dins_relay;
+}
+
+bool EmbeddedTomatoNode::IsPublicSearchable() const
+{
+    LOCK(m_cs);
+    return m_initialized && m_public_searchable;
+}
+
+uint64_t EmbeddedTomatoNode::GetCurrentEpoch7d() const noexcept
+{
+    return std::max<uint64_t>(NowMs(), dins::GENESIS_FLOOR_MS) / (7ULL * 24ULL * 3600ULL * 1000ULL);
 }
 
 dins::Disposition EmbeddedTomatoNode::GetHiddenDisposition() const
@@ -505,20 +529,23 @@ bool EmbeddedTomatoNode::StripeAndFrameForPeer(
     }
 
     LOCK(m_cs);
-    epoch_out = m_identity.epoch_index;
+    epoch_out = GetCurrentEpoch7d();
     round_out = m_local_round++;
     const auto tags = DeriveRoundLaneTags(peer_link_key, epoch_out, round_out);
 
-    for (const auto& cell : cells) {
-        PersistLocalCellLocked(cell);
-        EnqueueWfqLocked(dins::ChannelClass::LEDGER, cell);
-    }
-
+    // Peer-isolated Class-0 LEDGER WFQ accounting: update virtual finish time under the
+    // hidden 0xeadd MINER weight without mixing unrelated STORAGE/SERVICE cells into this peer's frame.
     framed_out.clear();
     framed_out.reserve(cells.size());
-    for (size_t i = 0; i < cells.size(); ++i) {
-        const auto [cls, cell] = DrainWfqSlotLocked();
-        framed_out.push_back(dins::FrameLaneCell(tags[static_cast<size_t>(cls)], cell));
+    for (const auto& cell : cells) {
+        PersistLocalCellLocked(cell);
+        const double start = std::max(m_wfq_vt, m_wfq_vf[0]);
+        const double finish = start + (1.0 / static_cast<double>(m_wfq_weights[0]));
+        m_wfq_vf[0] = finish;
+        m_wfq_vt = finish;
+        ++m_metrics.wfq_enqueued[0];
+        ++m_metrics.wfq_drained[0];
+        framed_out.push_back(dins::FrameLaneCell(tags[static_cast<size_t>(dins::ChannelClass::LEDGER)], cell));
     }
 
     ++m_metrics.pieces_striped;
@@ -527,10 +554,11 @@ bool EmbeddedTomatoNode::StripeAndFrameForPeer(
         m_metrics.last_piece_id_hex = HexStr(std::span<const unsigned char>{cells[0].data() + 10, 32});
     }
     switch (inner_type) {
-    case SwarmInnerType::CMPCTBLOCK: ++m_metrics.compact_blocks_striped; break;
-    case SwarmInnerType::HEADERS:    ++m_metrics.headers_striped; break;
-    case SwarmInnerType::TX:         ++m_metrics.txs_striped; break;
-    case SwarmInnerType::BLOCKTXN:   ++m_metrics.blocktxn_striped; break;
+    case SwarmInnerType::CMPCTBLOCK:       ++m_metrics.compact_blocks_striped; break;
+    case SwarmInnerType::HEADERS:          ++m_metrics.headers_striped; break;
+    case SwarmInnerType::TX:               ++m_metrics.txs_striped; break;
+    case SwarmInnerType::BLOCKTXN:         ++m_metrics.blocktxn_striped; break;
+    case SwarmInnerType::EPOCH_CHECKPOINT: ++m_metrics.checkpoints_striped; break;
     }
     return true;
 }
@@ -661,6 +689,104 @@ void EmbeddedTomatoNode::RunExitVpnWatchdogTick()
     memory_cleanse(ed_sk.data(), ed_sk.size());
 }
 
+std::vector<std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>> EmbeddedTomatoNode::PartitionCellsMultipath(
+    const std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>& cells,
+    size_t peer_count)
+{
+    if (peer_count == 0) return {};
+    if (peer_count < 3) {
+        return std::vector<std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>>(peer_count, cells);
+    }
+    // Distribute 6 shards per stripe round-robin across `peer_count` peers (2 shards/peer for 3 peers -> 0.55x link load)
+    std::vector<std::vector<std::array<unsigned char, dins::SWARM_CELL_SIZE>>> buckets(peer_count);
+    for (const auto& cell : cells) {
+        const size_t shard_idx = cell[2];
+        const size_t stripe_idx = cell[3];
+        const size_t target_peer = (stripe_idx * dins::SWARM_TOTAL_SHARDS + shard_idx) % peer_count;
+        buckets[target_peer].push_back(cell);
+    }
+    return buckets;
+}
+
+bool EmbeddedTomatoNode::IngestEpochCheckpoint(int64_t peer_id,
+                                               std::span<const unsigned char> raw_ckpt,
+                                               std::string& error_out,
+                                               bool verify_pow,
+                                               size_t min_quorum_sigs)
+{
+    if (raw_ckpt.size() > 8192) {
+        error_out = "oversized epoch checkpoint (> 8 KiB)";
+        return false;
+    }
+
+    const uint64_t current_win = dins::Epoch30Of(NowMs());
+    {
+        LOCK(m_cs);
+        if (m_ckpt_peer_rate.size() > 1024 && !m_ckpt_peer_rate.contains(peer_id)) {
+            m_ckpt_peer_rate.erase(m_ckpt_peer_rate.begin());
+        }
+        auto& rate = m_ckpt_peer_rate[peer_id];
+        if (rate.first != current_win) {
+            rate.first = current_win;
+            rate.second = 0;
+        }
+        if (rate.second >= 2) {
+            error_out = "epoch checkpoint per-peer rate limit exceeded (max 2 / 30 min)";
+            return false;
+        }
+        ++rate.second;
+    }
+
+    dins::EpochCheckpointV1 parsed;
+    if (!dins::DecodeEpochCheckpoint(raw_ckpt, parsed)) {
+        error_out = "malformed EpochCheckpointV1 binary encoding";
+        return false;
+    }
+    if (!dins::VerifyEpochCheckpoint(parsed, verify_pow, min_quorum_sigs, &error_out)) {
+        return false;
+    }
+
+    const auto ckpt_hash = dins::ComputeEpochCheckpointHash(parsed);
+    LOCK(m_cs);
+    if (m_latest_ckpt.has_value() && parsed.epoch30 < m_latest_ckpt->epoch30) {
+        error_out = "stale checkpoint epoch30";
+        return false;
+    }
+    m_latest_ckpt = std::move(parsed);
+    m_latest_ckpt_hash = ckpt_hash;
+    ++m_ckpt_received_count;
+    return true;
+}
+
+EmbeddedTomatoNode::CheckpointCrossCheckTelemetry EmbeddedTomatoNode::CrossValidateTipWithCheckpoint(
+    uint64_t local_tip_height,
+    uint64_t local_mtp_sec) const
+{
+    CheckpointCrossCheckTelemetry out;
+    LOCK(m_cs);
+    if (!m_latest_ckpt.has_value()) return out;
+
+    out.has_checkpoint = true;
+    out.ckpt_epoch30 = m_latest_ckpt->epoch30;
+    out.anchored_chain_count = m_latest_ckpt->chain_anchors.size();
+
+    static constexpr std::array<unsigned char, 4> BTC_TAG{'B', 'T', 'C', 0};
+    for (const auto& a : m_latest_ckpt->chain_anchors) {
+        if (a.anchor_type == dins::ChainAnchorType::UTXO_POW && a.chain_tag == BTC_TAG) {
+            out.btc_anchor_height = a.tip_height;
+            out.btc_anchor_mtp_sec = a.median_time_sec;
+            out.height_lag = static_cast<int64_t>(a.tip_height) - static_cast<int64_t>(local_tip_height);
+            out.clock_skew_sec = static_cast<int64_t>(local_mtp_sec) - static_cast<int64_t>(a.median_time_sec);
+            // Non-forking eclipse / stale-tip warning if local tip lags >= 6 blocks behind PoW-verified checkpoint
+            out.eclipse_suspected = (out.height_lag >= 6);
+            // Clock-skew warning if local MTP deviates > 3600s from multi-chain checkpoint MTP
+            out.clock_skew_warning = (out.clock_skew_sec > 3600 || out.clock_skew_sec < -3600);
+            break;
+        }
+    }
+    return out;
+}
+
 SwarmMetricsSnapshot EmbeddedTomatoNode::GetSwarmMetrics() const
 {
     LOCK(m_cs);
@@ -675,6 +801,8 @@ UniValue EmbeddedTomatoNode::GetDinsInfoJson(bool include_local_hidden_dispositi
     obj.pushKV("dins_enabled", m_dins_enabled);
     obj.pushKV("dins_only_fail_closed", m_dins_only);
     obj.pushKV("swarm_enabled", m_swarm_enabled);
+    obj.pushKV("dins_relay_opt_in", m_dins_relay);
+    obj.pushKV("public_searchable", m_public_searchable);
     obj.pushKV("bip155_network_id", static_cast<int>(CNetAddr::BIP155Network::DINS));
     obj.pushKV("address", m_identity.canonical_dins_host);
     obj.pushKV("alias", m_identity.alias_tomato);
@@ -685,7 +813,7 @@ UniValue EmbeddedTomatoNode::GetDinsInfoJson(bool include_local_hidden_dispositi
     obj.pushKV("node_child_hash", HexStr(m_identity.node_child));
     obj.pushKV("blinded_dag_token", HexStr(m_identity.alias_dag_keys.tk));
     obj.pushKV("dag_records", static_cast<int64_t>(m_dag_by_tk.size()));
-    obj.pushKV("epoch_index", static_cast<int64_t>(m_identity.epoch_index));
+    obj.pushKV("epoch_index", static_cast<int64_t>(GetCurrentEpoch7d()));
     obj.pushKV("sam_bound", m_sam_bound);
 
     // Note: disposition code (0xeadd) is strictly HIDDEN from public responses; only local admin sees tier info.
@@ -711,10 +839,24 @@ UniValue EmbeddedTomatoNode::GetDinsInfoJson(bool include_local_hidden_dispositi
     swarm.pushKV("compact_blocks_striped", static_cast<int64_t>(m_metrics.compact_blocks_striped));
     swarm.pushKV("headers_striped", static_cast<int64_t>(m_metrics.headers_striped));
     swarm.pushKV("txs_striped", static_cast<int64_t>(m_metrics.txs_striped));
+    swarm.pushKV("checkpoints_striped", static_cast<int64_t>(m_metrics.checkpoints_striped));
     swarm.pushKV("stored_cells", static_cast<int64_t>(m_metrics.stored_cells_on_disk));
     swarm.pushKV("last_piece_id", m_metrics.last_piece_id_hex);
     swarm.pushKV("last_block_hash", m_metrics.last_block_hash_hex);
     obj.pushKV("swarm", std::move(swarm));
+
+    UniValue ckpt_json(UniValue::VOBJ);
+    ckpt_json.pushKV("cadence_sec", static_cast<int64_t>(dins::CKPT_EPOCH_MS / 1000ULL));
+    ckpt_json.pushKV("current_epoch30", static_cast<int64_t>(dins::Epoch30Of(NowMs())));
+    ckpt_json.pushKV("received_count", static_cast<int64_t>(m_ckpt_received_count));
+    if (m_latest_ckpt.has_value()) {
+        ckpt_json.pushKV("latest_epoch30", static_cast<int64_t>(m_latest_ckpt->epoch30));
+        ckpt_json.pushKV("latest_hash", HexStr(m_latest_ckpt_hash));
+        ckpt_json.pushKV("dag_epoch_root", HexStr(m_latest_ckpt->dag_epoch_root));
+        ckpt_json.pushKV("anchored_chains", static_cast<int64_t>(m_latest_ckpt->chain_anchors.size()));
+        ckpt_json.pushKV("quorum_sigs", static_cast<int64_t>(m_latest_ckpt->attestations.size()));
+    }
+    obj.pushKV("epoch_checkpoint", std::move(ckpt_json));
 
     UniValue transport(UniValue::VOBJ);
     transport.pushKV("note", "Internal loopback IPC plumbing only — NOT a public DINS address.");
