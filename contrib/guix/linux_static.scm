@@ -1,0 +1,13 @@
+;; Copyright (c) The Bitcoin Core developers
+;; Distributed under the MIT software license, see the accompanying
+;; file COPYING or https://opensource.org/license/mit.
+
+(use-modules (toolchains))
+
+(packages->manifest
+ (append
+  (let ((target (getenv "HOST")))
+    (cond ((string-contains target "-linux-")
+           (list (make-bitcoin-cross-toolchain target
+                                               #:base-gcc linux-base-gcc-minimal)))
+          (else '())))))

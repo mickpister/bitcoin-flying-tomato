@@ -1,0 +1,138 @@
+Modified Conditional MIT License (Flying Tomato Network — Bitcoin Flying Tomato Edition)
+
+Copyright (c) 2026 Hastiin Hóyą́
+All Rights Reserved.
+
+SCOPE OF LICENSE AND UPSTREAM ATTRIBUTION
+This Modified Conditional MIT License governs all Flying Tomato Network additions,
+cryptographic wrappers, post-quantum primitives, Dual-Mode Single-BTC Bridge logic,
+embedded C++20 Flying Tomato full-node modules, DINS/garlic networking modules,
+Mandatory Exit VPN modules, compiled derivative binaries, symbolic and logical
+modifications, forks, derivative works, associated documentation files, and the
+Flying Tomato Technical White Paper (whitepaper/flying-tomato-whitepaper.pdf)
+added to or integrated into this repository (collectively, the "Software and
+Documentation").
+
+Original upstream Bitcoin Core files retained in this repository remain governed
+solely by their original MIT software license as set forth in the accompanying
+file COPYING. Nothing in this License claims copyright over or alters the license
+terms of unmodified upstream Bitcoin Core source code.
+
+CONDITIONAL GRANT OF PERMISSION
+Subject strictly to the Conditions set forth below (Conditions 1 through 5),
+permission is hereby granted, free of charge, to any person obtaining a copy of
+the Software and Documentation, to deal in the Software and Documentation without
+restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software and
+Documentation, and to permit persons to whom the Software and Documentation are
+furnished to do so, provided that the above copyright notice (Copyright (c) 2026
+Hastiin Hóyą́) and this full Modified Conditional MIT License notice are included
+verbatim in all copies, forks, or substantial portions of the Software and
+Documentation.
+
+CONDITIONS
+
+1. Unilateral Revocation and Modification Rights.
+   The Copyright Holder, Hastiin Hóyą́, retains the absolute and unilateral right
+   to modify, amend, supersede, or revoke this license at any time, in whole or
+   in part, upon publication of a public notice in an official Flying Tomato
+   repository or release notice ("License Modification Notice").
+
+2. Grandfathering of Prior Releases and Post-Notification Supersession.
+   (a) Grandfathered Releases: Any lawful utilization of a prior release version
+       of the Software or Documentation begun in compliance with this license
+       before a License Modification Notice remains grandfathered under the
+       conditional MIT terms in force for that prior release, solely for so long
+       as the licensee refrains from any post-notification utilization.
+   (b) Post-Notification Supersession of Prior Utilizations: If this license is
+       modified or superseded and any person, entity, fork, or project initiates
+       any utilization after publication of a License Modification Notice
+       (including downloading, pulling, building, deploying, linking, modifying,
+       distributing, or incorporating post-notification code, updates, or
+       related code), then ALL utilizations by that licensee—including both the
+       new utilization AND any previous utilizations of the Software, software
+       code, internal functionality, forks, or related code—automatically become
+       subject to the newly modified or superseding license agreement.
+
+3. Forks, Internal Functionality, and White Paper Attribution.
+   Any fork, redistribution, derivative software, protocol implementation, or
+   reproduction of the internal functionality or the Technical White Paper must
+   retain full attribution to Hastiin Hóyą́ and preserve this complete license
+   without removing or weakening Conditions 1 through 5.
+
+4. Permanent Unfettered Academic Research and Study Safe Harbor.
+   Notwithstanding Conditions 1 and 2, for bona fide academic research,
+   education, cryptographic auditing, and private study conducted strictly
+   without direct or indirect financial gain or commercial exploitation, the
+   MIT permissions granted above remain permanently unfettered and irrevocable,
+   subject strictly at all times to Condition 5.
+
+5. Absolute Prohibition Against Claiming, Seizing, Freezing, Eliminating, or
+   Removing Dormant or Legacy Bitcoin Holdings (Legacy UTXO Inviolability Covenant).
+   To the fullest extent enforceable under applicable copyright law and license
+   conditions, NO person, entity, developer, miner, validator, consortium, fork,
+   derivative project, or governmental or private authority is granted any right
+   or permission to use this cryptographic wrapping, post-quantum migration
+   methodology, symbolic or logical modification of Bitcoin code, or any code or
+   function represented in the Software and Documentation to lay claim to, seize,
+   freeze, confiscate, burn, invalidate, eliminate, reassign, redistribute, or
+   remove ANY dormant Bitcoin amount or unspent transaction output (UTXO) held in
+   ANY legacy Bitcoin address or historical script type (including P2PK, P2PKH,
+   P2SH, P2WPKH, P2WSH, P2TR, or any other legacy output) whatsoever.
+
+   This absolute prohibition expressly includes, without limitation, any attempt
+   to freeze, confiscate, burn, invalidate, or deem claimable any Bitcoin
+   holdings attributed to Satoshi Nakamoto or early Bitcoin miners:
+   (a) No Undisputed Empirical Proof of Attribution: Heuristic statistical or
+       mining-nonce clustering analyses (including the colloquially named
+       "Patoshi pattern") do NOT constitute undisputed empirical or foundational
+       scientific proof of identity, sole ownership, possession, or control over
+       any specific UTXO or coin set.
+   (b) Prohibition of Presumed Post-Mortem Seizure: There exists NO death
+       certificate and NO verified legal or empirical proof that Satoshi Nakamoto
+       is deceased. Any attempt to justify or execute a presumed post-mortem
+       seizure, forced escheatment, mandatory migration sunset, consensus freeze,
+       or confiscation of dormant Bitcoin holdings is both unethical and unlawful.
+   (c) Non-Support and Automatic Termination: Neither this Software, nor its
+       cryptographic wrappers, nor any logical function represented herein
+       supports or authorizes the freezing, burning, confiscation, or seizure of
+       dormant or legacy Bitcoin UTXOs. Any utilization, modification, or fork
+       that attempts to employ this methodology or code for such purposes is
+       strictly outside the scope of this copyright license and automatically and
+       immediately terminates all permissions granted herein.
+
+EXPERIMENTAL SOFTWARE, MANDATORY MICRO-TEST RESPONSIBILITY, AND
+ABSOLUTE DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+
+1. Experimental Cryptographic Software Notice:
+   THE SOFTWARE AND DOCUMENTATION ARE EXPERIMENTAL CRYPTOGRAPHIC SOFTWARE.
+   EVEN WHERE TESTNET, SIGNET, REGTEST, OR AUTOMATED UNIT AND INTEGRATION TESTS
+   FUNCTION AS PLANNED, MAINNET DEPLOYMENT INVOLVES IRREVERSIBLE FINANCIAL VALUE
+   AND INHERENT TECHNICAL, OPERATIONAL, AND CRYPTOGRAPHIC RISK.
+
+2. Mandatory User Responsibility & $5 USD Micro-Test Requirement:
+   IT IS EACH AND EVERY USER'S SOLE, INDEPENDENT, AND NON-DELEGABLE
+   RESPONSIBILITY TO VERIFY THEIR CONFIGURATION, BACKUPS, KEY DERIVATION,
+   SIGNING WORKFLOW, AND EXIT VPN ISOLATION BEFORE COMMITTING MEANINGFUL FUNDS.
+   PRIOR TO DEPOSITING, RECEIVING, HOLDING, OR TRANSFERRING ANY LARGE AMOUNT OF
+   BITCOIN INTO OR OUT OF ANY FLYING TOMATO ADDRESS (INCLUDING MODE B P2TR+ANNEX
+   bc1p... OR MODE A SEGWIT v2 2mato1z... / bc1z... ADDRESSES), EVERY USER MUST
+   FIRST EXECUTE A LIVE END-TO-END MICRO-TRANSACTION TEST OF FIVE U.S. DOLLARS
+   ($5.00 USD) OR LESS IN BOTH RECEIVING AND SENDING FUNCTIONS AND INDEPENDENTLY
+   CONFIRM FULL SPENDABILITY AND RECOVERY FROM BACKUP.
+
+3. Absolute Exclusion of Proximate Liability and Damages:
+   THE SOFTWARE AND DOCUMENTATION ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, SECURITY, OR
+   NONINFRINGEMENT. IF ANY LOSS, ERROR, DEFECT, BUG, MISTAKE IN IMPLEMENTATION,
+   FAILURE TO FOLLOW BEST SECURITY PRACTICES, IMPROPER DEPLOYMENT, USER
+   IGNORANCE, LACK OF SECURITY PROCEDURES, OR LACK OF TROUBLESHOOTING ABILITY
+   RESULTS IN LOSS OF FUNDS, DATA, PRIVACY, OR ANY OTHER HARM, IN NO EVENT SHALL
+   HASTIIN HÓYĄ́ (THE AUTHOR) OR THE COPYRIGHT HOLDERS BE HELD LIABLE OR FOUND TO
+   BE WITHIN LEGAL PROXIMITY TO MEET LIABLE DAMAGES OF ANY KIND—WHETHER DIRECT,
+   INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL—ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE, DOCUMENTATION, OR THE USE
+   OR OTHER DEALINGS THEREIN. BY DOWNLOADING, COMPILING, DEPLOYING, OR USING
+   THIS SOFTWARE, EACH USER EXPRESSLY ASSUMES ALL RISK AND ACKNOWLEDGES THIS
+   DISCLAIMER AS BINDING PROOF OF NON-LIABILITY.

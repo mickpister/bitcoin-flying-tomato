@@ -1,0 +1,259 @@
+% Copyright (c) 2026 Hastiin Hóyą́ — Flying Tomato Network
+% Distributed under the Modified Conditional MIT License, see LICENSE.
+% Standalone TikZ Macro-Level System & Cryptographic Architecture Diagram for bitcoin-flying-tomato (v0.01)
+
+\documentclass[tikz,border=18pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.multipart,shadows.blur,backgrounds,calc}
+
+% Refined color palette
+\definecolor{bgcanvas}{HTML}{F8FAFC}
+\definecolor{titlebg}{HTML}{0F172A}
+\definecolor{titlegold}{HTML}{F59E0B}
+\definecolor{zone1bg}{HTML}{FFF7ED}
+\definecolor{zone1bd}{HTML}{EA580C}
+\definecolor{zone2bg}{HTML}{FEF2F2}
+\definecolor{zone2bd}{HTML}{DC2626}
+\definecolor{zone3bg}{HTML}{EFF6FF}
+\definecolor{zone3bd}{HTML}{2563EB}
+\definecolor{emeraldbox}{HTML}{ECFDF5}
+\definecolor{emeraldbd}{HTML}{059669}
+\definecolor{purplebox}{HTML}{F5F3FF}
+\definecolor{purplebd}{HTML}{7C3AED}
+\definecolor{amberbox}{HTML}{FFFBEB}
+\definecolor{amberbd}{HTML}{D97706}
+\definecolor{slatebox}{HTML}{F1F5F9}
+\definecolor{slatebd}{HTML}{334155}
+\definecolor{inkdark}{HTML}{0F172A}
+
+\begin{document}
+\begin{tikzpicture}[
+    font=\sffamily,
+    >=Stealth,
+    box/.style={
+        rectangle, rounded corners=6pt, draw=#1, fill=white, line width=1.1pt,
+        align=left, text width=6.6cm, inner sep=7pt,
+        execute at begin node=\setlength{\baselineskip}{10pt},
+        blur shadow={shadow blur steps=5, shadow opacity=14, shadow xshift=1pt, shadow yshift=-1.5pt}
+    },
+    widebox/.style={
+        rectangle, rounded corners=6pt, draw=#1, fill=white, line width=1.15pt,
+        align=left, text width=8.0cm, inner sep=7pt,
+        execute at begin node=\setlength{\baselineskip}{10pt},
+        blur shadow={shadow blur steps=5, shadow opacity=14, shadow xshift=1pt, shadow yshift=-1.5pt}
+    },
+    zonebox/.style 2 args={
+        rectangle, rounded corners=10pt, draw=#1, fill=#2, line width=1.2pt, dashed
+    },
+    zonetitle/.style={
+        font=\sffamily\bfseries\scriptsize, text=#1, anchor=south west
+    },
+    arr/.style={-{Stealth[length=6pt,width=4.5pt]}, line width=1.15pt, draw=#1},
+    darr/.style={{Stealth[length=5.5pt,width=4pt]}-{Stealth[length=5.5pt,width=4pt]}, line width=1.15pt, draw=#1},
+    arrlbl/.style={
+        font=\sffamily\tiny\bfseries, text=#1, fill=bgcanvas, inner sep=2pt, rounded corners=2pt
+    }
+]
+
+% ============================================================================
+% COLUMN 1 (x = 3.6): LAYER 1 — KEY TREE & DUAL-MODE SINGLE-BTC PQ BRIDGE
+% ============================================================================
+\node[box=zone1bd, fill=amberbox, anchor=north] (seed) at (3.6, 13.0) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone1bd} 1A. 32B Master Seed \& 5-Layer Key Tree}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ \texttt{derivepq2matoaddress} (RAM-cleansed HKDF-SHA256)\\
+    \textbullet\ Classical: \texttt{secp256k1} BIP-340 x-only pubkey $P_{\text{btc}}$\\
+    \textbullet\ Identity: \texttt{Ed25519} $\rightarrow$ $\texttt{childHash} = \text{SHA-512}(\text{dom}\|pk)$\\
+    \textbullet\ Post-Quantum: \textbf{FIPS 203 ML-KEM-768} + \textbf{FIPS 205 SLH-DSA-128f}\\
+    \textbullet\ Genesis Anchor: \texttt{05/Dec/2026} Merkle Root ($L_0$)
+    }
+};
+
+\node[box=emeraldbd, fill=emeraldbox, below=0.42cm of seed] (modeb) {
+    \raggedright
+    {\footnotesize\bfseries\color{emeraldbd} 1B. Mode B: Mainnet-Safe P2TR + PQ Annex}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ Address: standard \texttt{bc1p...} / \texttt{bcrt1p...} (\texttt{OP\_1 <32B>})\\
+    \textbullet\ Tweaked via $H_{\text{pq\_commit}}$ --- \textbf{zero chainsplit on live BTC}\\
+    \textbullet\ Any stock wallet sends BTC; spend attaches \textbf{17,318\,B} annex:\\
+    \quad \texttt{0x50||"2MTO"||0x01||opening(224B)||sig\_slh(17,088B)}\\
+    \textbullet\ Passes stock Taproot consensus + \texttt{IsWitnessStandard()}
+    }
+};
+
+\node[box=purplebd, fill=purplebox, below=0.42cm of modeb] (modea) {
+    \raggedright
+    {\footnotesize\bfseries\color{purplebd} 1C. Mode A: Native SegWit v2 (\texttt{2mato1z...})}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ Address: \texttt{2mato1z...} $\leftrightarrow$ identical \texttt{bc1z...} (\texttt{OP\_2 <32B>})\\
+    \textbullet\ 5-layer witness program $W_{\text{2mato}}$; dual Schnorr + SLH-DSA\\
+    \textbullet\ Enforced on \texttt{regtest}/\texttt{signet}/\texttt{testnet} (\texttt{SCRIPT\_VERIFY\_PQ2MATO})\\
+    \textbullet\ Gated off on mainnet pre-soft-fork; \texttt{'Q'} PQ SigCache (16 sigops)
+    }
+};
+
+\node[box=slatebd, fill=slatebox, below=0.42cm of modea] (covenant) {
+    \raggedright
+    {\footnotesize\bfseries\color{slatebd} 1D. Legacy UTXO Inviolability Covenant}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ Single Bitcoin UTXO set --- \textbf{NO fork, NO double issuance}\\
+    \textbullet\ Legacy \texttt{1...}/\texttt{3...}/\texttt{bc1q...}/\texttt{bc1p...} stay permanently spendable\\
+    \textbullet\ \textbf{LICENSE Cond.\ 5:} Prohibits freezing, burning, or claiming\\
+    \quad dormant coins (incl.\ unverified ``Patoshi'' / Satoshi UTXOs)
+    }
+};
+
+% ============================================================================
+% COLUMN 2 (x = 13.0): LAYER 2 — bitcoind + EMBEDDED HEADLESS C++20 TOMATO NODE
+% ============================================================================
+\node[widebox=zone2bd, anchor=north] (btccore) at (13.0, 13.0) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone2bd} 2A. Bitcoin Core \texttt{32.99.0} Consensus, Wallet \& Mining Engine}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ \texttt{validation.cpp} \& \texttt{interpreter.cpp}: gated \texttt{SCRIPT\_VERIFY\_PQ2MATO}, \texttt{VerifyScript}\\
+    \textbullet\ \texttt{policy.cpp}: allows exact 17,318\,B \texttt{2MTO} PQ annex; rejects arbitrary annexes\\
+    \textbullet\ \texttt{rpc/mining.cpp} + \texttt{NewPoWValidBlock}: routes live P2P, \texttt{submitblock},\\
+    \quad \texttt{submitheader}, and solo/virtual \texttt{generatetoaddress} $\rightarrow$ \texttt{0xeadd} Swarm\\
+    \textbullet\ Custom 20-asset Flying Tomato Gold Crest branding (Qt, ICNS, ICO, NSIS)
+    }
+};
+
+\node[widebox=zone2bd, fill=zone2bg, below=0.58cm of btccore] (embedded) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone2bd} 2B. Embedded Headless C++20 Flying Tomato Full Node (\texttt{src/tomato/})}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ Owned by \texttt{node::NodeContext} (\textbf{zero external Tomato daemon or Node.js})\\
+    \textbullet\ Self-contained C++20 crypto: constant-time \texttt{ctaes} AES-256-GCM, AES-256-CTR,\\
+    \quad HKDF-SHA512, X25519, strict Ed25519, ML-KEM-768, SLH-DSA-128f (KAT-verified)\\
+    \textbullet\ Persistent \texttt{0600} \texttt{node\_identity.dat} + Federated FCFS DINS DAG (\texttt{05/Dec/2026})\\
+    \textbullet\ Native \texttt{NET\_DINS} (BIP-155 \texttt{0x07}, 96\,B) $\rightarrow$ \texttt{<154-b32>.dins.tomato} in \texttt{localaddresses}\\
+    \textbullet\ Zero IP plumbing leak: \texttt{getnetworkinfo.networks[dins].proxy == ""}
+    }
+};
+
+\node[widebox=zone2bd, below=0.58cm of embedded] (swarm) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone2bd} 2C. Hidden \texttt{0xeadd} MINER WFQ \& RS(4,2) 512\,B Garlic Data Swarm}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ Default local-only disposition: \textbf{\texttt{0xeadd} MINER (4$\times$ LEDGER priority)}\\
+    \textbullet\ \textbf{Strictly hidden:} NEVER leaked in logs, public RPCs, or plaintext packets\\
+    \textbullet\ Reed-Solomon \textbf{RS(4,2)} over $GF(2^8)$: 4 data + 2 parity 512\,B cells (recovers 2 drops)\\
+    \textbullet\ \texttt{NetMsgType::DINSSWARM} (514\,B frames): masked by rotating 16-bit PRF lane tags\\
+    \quad \texttt{DeriveRoundLaneTags(session\_id, epoch, round)} + Class-5 constant cover chaff\\
+    \textbullet\ Stripes \texttt{CMPCTBLOCK}, \texttt{HEADERS}, \texttt{TX}, \texttt{BLOCKTXN} + solo/regtest mined blocks
+    }
+};
+
+% ============================================================================
+% COLUMN 3 (x = 22.4): LAYER 3 — HYBRID PQ P2P, MANDATORY EXIT VPN & ECOSYSTEM
+% ============================================================================
+\node[box=zone3bd, fill=zone3bg, anchor=north] (bip324) at (22.4, 13.0) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone3bd} 3A. Hybrid PQ P2P (\texttt{v2-pq-tomato})}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ \texttt{EllSwift(secp256k1) + X25519 + ML-KEM-768}\\
+    \textbullet\ Advertises \texttt{TMPQ\textbackslash x01} in BIP-324 \texttt{VERSION}\\
+    \textbullet\ Service flags: \texttt{NODE\_TOMATO\_PQ}, \texttt{NODE\_DINS},\\
+    \quad \texttt{NODE\_DINS\_SWARM}\\
+    \textbullet\ 0-extra-RTT fallback to stock BIP-324 v2 peers
+    }
+};
+
+\node[box=zone2bd, fill=zone2bg, below=0.52cm of bip324] (exitvpn) {
+    \raggedright
+    {\footnotesize\bfseries\color{zone2bd} 3B. Mandatory Fail-Closed Exit VPN Gate}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ \texttt{ConnectDirectly()} \textbf{HARD-REFUSES} non-loopback\\
+    \quad clearnet sockets when \texttt{-dins=1} \& VPN is down\\
+    \textbullet\ 15 API+Key VPN providers (RAM-only keys),\\
+    \quad sanitized WG/OVPN (RCE blocked), opt-in VPN Gate\\
+    \textbullet\ \textbf{PRIVATE} vs \textbf{PUBLIC} (\texttt{ft-public-exit-lsa-v1}):\\
+    \quad mandatory Risk Notice in CLI script \& Qt GUI\\
+    \textbullet\ 2\,s Watchdog + \texttt{nftables} \texttt{policy drop} + \texttt{EXIT-REVOKE}
+    }
+};
+
+\node[box=emeraldbd, fill=emeraldbox, below=0.52cm of exitvpn] (bridge) {
+    \raggedright
+    {\footnotesize\bfseries\color{emeraldbd} 3C. Sovereign Bridge \& Clearnet Egress}\\[3pt]
+    {\scriptsize\color{inkdark}
+    \textbullet\ \textbf{Internal Garlic Mesh (\texttt{.tomato}):}\\
+    \quad \texttt{btc.rpc.bridge.tomato} (\texttt{X25519MLKEM768} TLS 1.3)\\
+    \quad links Linux/macOS/Windows Full Nodes, Android\\
+    \quad app \& OS-native Flying Tomato Browsers\\
+    \textbullet\ \textbf{Clearnet Bitcoin Mainnet Broadcast:}\\
+    \quad exits \textbf{ONLY} through verified VPN (\texttt{wg0}/\texttt{tun0})
+    }
+};
+
+% ============================================================================
+% TOP BANNER & BOTTOM FOOTER (strictly positioned outside all zones!)
+% ============================================================================
+\node[
+    rectangle, rounded corners=8pt, fill=titlebg, text=white,
+    minimum width=26.2cm, minimum height=1.65cm, align=center, inner sep=8pt,
+    anchor=south
+] (banner) at (13.0, 14.25) {
+    {\Large\bfseries BITCOIN FLYING TOMATO (\texttt{v0.01}) --- MACRO-LEVEL ARCHITECTURE}\\[5pt]
+    {\small\color{titlegold}\bfseries Single-BTC Post-Quantum Bridge (Zero Fork) \;\textbullet\; Embedded Headless C++20 Flying Tomato Full Node \;\textbullet\; Hidden \texttt{0xeadd} RS(4,2) Mining Swarm \;\textbullet\; Mandatory Fail-Closed Exit VPN}
+};
+
+% ============================================================================
+% ZONE FRAMES (drawn on background layer, with canvas drawn FIRST underneath!)
+% ============================================================================
+\begin{scope}[on background layer]
+    \node[zonebox={zone1bd}{zone1bg}, fit=(seed)(modeb)(modea)(covenant), inner sep=10pt] (z1) {};
+    \node[zonebox={zone2bd}{zone2bg!40!white}, fit=(btccore)(embedded)(swarm), inner sep=10pt] (z2) {};
+    \node[zonebox={zone3bd}{zone3bg!55!white}, fit=(bip324)(exitvpn)(bridge), inner sep=10pt] (z3) {};
+\end{scope}
+
+\node[zonetitle=zone1bd] at ($(z1.north west)+(0.15,0.12)$) {LAYER 1: PQ IDENTITY \& SINGLE-BTC BRIDGE};
+\node[zonetitle=zone2bd] at ($(z2.north west)+(0.15,0.12)$) {LAYER 2: \texttt{bitcoind} + EMBEDDED C++20 TOMATO NODE};
+\node[zonetitle=zone3bd] at ($(z3.north west)+(0.15,0.12)$) {LAYER 3: PQ P2P, EXIT VPN \& ECOSYSTEM};
+
+\path let \p1=(z1.south), \p2=(z2.south), \p3=(z3.south) in
+    coordinate (lowest) at (13.0, {min(\y1,\y2,\y3)});
+
+\node[
+    rectangle, rounded corners=7pt, draw=slatebd, fill=titlebg, text=white,
+    minimum width=26.2cm, minimum height=1.25cm, align=center, inner sep=7pt,
+    anchor=north
+] (footer) at ($(lowest)+(0,-0.55cm)$) {
+    {\footnotesize\bfseries\color{titlegold} SECURITY INVARIANTS:}\;
+    {\scriptsize Byte-Identical C++20 $\leftrightarrow$ JS KAT Parity \;\textbullet\; Zero Clearnet IP Leak (\texttt{dins.proxy == ""}) \;\textbullet\; Hidden \texttt{0xeadd} PRF Lane Masking \;\textbullet\; Zero Fork / Single BTC UTXO Set}\\[3pt]
+    {\scriptsize\color{red!30!white}\bfseries EXPERIMENTAL CRYPTOGRAPHIC SOFTWARE:}\;
+    {\scriptsize Users MUST verify backups \& execute a live $\le\mathbf{\$5.00\text{ USD}}$ receive + send micro-test before larger deposits. Author (\textbf{Hastiin H\'oy\k{a}\!\'{}}) disclaims all proximate/liable damages (\texttt{LICENSE}).}
+};
+
+% ============================================================================
+% ARROWS & DATA FLOWS (with clean white-pill labels, zero collisions)
+% ============================================================================
+% Column 1 vertical
+\draw[arr=zone1bd] (seed.south) -- (modeb.north);
+\draw[arr=purplebd] (modeb.south) -- (modea.north);
+\draw[arr=slatebd, dashed] (modea.south) -- (covenant.north);
+
+% Column 1 <-> Column 2
+\draw[darr=emeraldbd] (modeb.east) -- node[arrlbl=emeraldbd, midway, above=2pt] {P2TR + Annex} (btccore.west |- modeb.east);
+\draw[darr=purplebd] (modea.east) -- node[arrlbl=purplebd, midway, above=2pt] {SegWit v2} (embedded.west |- modea.east);
+
+% Column 2 vertical
+\draw[darr=zone2bd] (btccore.south) -- node[right=3pt, font=\sffamily\tiny\bfseries, text=zone2bd] {RPC / Mining / \texttt{NewPoWValidBlock}} (embedded.north);
+\draw[darr=zone2bd] (embedded.south) -- node[right=3pt, font=\sffamily\tiny\bfseries, text=zone2bd] {WFQ \texttt{0xeadd} + RS(4,2) 512\,B Cells} (swarm.north);
+
+% Column 2 <-> Column 3
+\draw[darr=zone3bd] (btccore.east |- bip324.west) -- node[arrlbl=zone3bd, midway, above=2pt] {P2P Sessions} (bip324.west);
+\draw[darr=zone2bd] (embedded.east) -- node[arrlbl=zone2bd, midway, above=2pt] {2\,s Watchdog} (exitvpn.west |- embedded.east);
+\draw[darr=emeraldbd] (swarm.east) -- ++(0.95cm,0) |- node[arrlbl=emeraldbd, pos=0.25, right=2pt] {514\,B \texttt{DINSSWARM}} (bridge.west);
+
+% Column 3 vertical
+\draw[arr=zone2bd] (bip324.south) -- node[right=3pt, font=\sffamily\tiny\bfseries, text=zone2bd] {Clearnet Gate} (exitvpn.north);
+\draw[arr=emeraldbd] (exitvpn.south) -- node[right=3pt, font=\sffamily\tiny\bfseries, text=emeraldbd] {Verified Tunnel Only} (bridge.north);
+
+\end{tikzpicture}
+\end{document}
